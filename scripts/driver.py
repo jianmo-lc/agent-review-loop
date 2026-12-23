@@ -31,6 +31,7 @@ from adapters import get_adapter  # noqa: E402
 from common import (  # noqa: E402
     AUTH_ERROR_RE,
     DEFAULT_LIMITS,
+    classify_runtime_error,
     LoopError,
     _atomic_write_json,
     active_failure_cooldown,
@@ -269,42 +270,74 @@ def cmd_probe(args: argparse.Namespace) -> dict:
             cli=cli, repo=tmp, prompt_arg=prompt, prompt_meta={"mode": "inline", "bytes": len(prompt.encode("utf-8"))},
             sid=None, mode="yolo", marker=None, attach_paths=[], state={}, out_log=None, err_log=None,
         )
+        classify_text = getattr(adapter, "classify_text", None)
         try:
-            stdin_kw = (
-                {"input": prompt}
-                if getattr(adapter, "PROMPT_VIA_STDIN", False)
-                else {"stdin": subprocess.DEVNULL}
-            )
-            proc = subprocess.run(
-                cmd,
-                cwd=tmp,
-                env=adapter.build_env(cli),
-                capture_output=True,
-                text=True,
-                timeout=args.timeout_sec,
-                start_new_session=True,
-                **stdin_kw,
-            )
-        except subprocess.TimeoutExpired:
-            return {"ok": False, "reason": "probe_timeout", "detail": f"probe 超过 {args.timeout_sec}s 未结束", "probeDir": tmp}
+            stdin_pipe = subprocess.PIPE if getattr(adapter, "PROMPT_VIA_STDIN", False) else subprocess.DEVNULL
+            with tempfile.TemporaryFile() as out_f, tempfile.TemporaryFile() as err_f:
+                proc = subprocess.Popen(
+                    cmd,
+                    cwd=tmp,
+                    env=adapter.build_env(cli),
+                    stdin=stdin_pipe,
+                    stdout=out_f,
+                    stderr=err_f,
+                    start_new_session=True,
+                )
+                if stdin_pipe == subprocess.PIPE and proc.stdin is not None:
+                    try:
+                        proc.stdin.write(prompt.encode("utf-8"))
+                        proc.stdin.close()
+                    except (BrokenPipeError, OSError):
+                        pass
+                deadline = time.time() + float(args.timeout_sec)
+                timed_out = False
+                early_auth = ""
+                while proc.poll() is None:
+                    if time.time() >= deadline:
+                        timed_out = True
+                        _kill_group(proc)
+                        break
+                    # 未登录的 CLI 可能挂在 OAuth 等待上：从 stderr 增量识别并提前结束
+                    err_f.seek(0)
+                    peek = err_f.read()[-4000:].decode("utf-8", errors="replace")
+                    kind = classify_text(peek) if classify_text is not None else classify_runtime_error(peek)
+                    if kind == "login_required":
+                        early_auth = peek
+                        _kill_group(proc)
+                        break
+                    time.sleep(0.3)
+                if timed_out:
+                    return {"ok": False, "reason": "probe_timeout", "detail": f"probe 超过 {args.timeout_sec}s 未结束", "probeDir": tmp}
+                if early_auth:
+                    return {
+                        "ok": False,
+                        "reason": "login_required: " + truncate_text(early_auth.strip(), 300),
+                        "probeDir": tmp,
+                    }
+                out_f.seek(0)
+                err_f.seek(0)
+                stdout_text = out_f.read().decode("utf-8", errors="replace")
+                stderr_text = err_f.read().decode("utf-8", errors="replace")
+                returncode = proc.returncode
+        except Exception as exc:
+            return {"ok": False, "reason": f"probe_error: {type(exc).__name__}: {exc}", "probeDir": tmp}
         parsed = adapter.parse_output(
-            out_text=proc.stdout or "", err_text=proc.stderr or "", returncode=proc.returncode,
+            out_text=stdout_text, err_text=stderr_text, returncode=returncode,
             marker=None, sid=None, monitor=None,
         )
         response = str(parsed.get("response") or "").strip()
         wrote = os.path.isfile(os.path.join(tmp, "probe.txt"))
-        tail = ((proc.stdout or "") + (proc.stderr or "")).strip()[-400:]
+        tail = (stdout_text + stderr_text).strip()[-400:]
         ok = bool(parsed.get("ok")) and bool(response) and wrote
         out = {
             "ok": ok,
             "response": response[:400],
             "wroteProbeFile": wrote,
-            "exitCode": proc.returncode,
+            "exitCode": returncode,
             "probeDir": tmp,
             "reason": None,
         }
         if not ok:
-            classify_text = getattr(adapter, "classify_text", None)
             tail_is_auth = (
                 classify_text(tail) == "login_required" if classify_text is not None else bool(AUTH_ERROR_RE.search(tail))
             )
@@ -312,7 +345,7 @@ def cmd_probe(args: argparse.Namespace) -> dict:
                 out["reason"] = "login_required: " + truncate_text(tail, 300)
             elif parsed.get("error_detail"):
                 out["reason"] = parsed["error_detail"]
-            elif proc.returncode == 0:
+            elif returncode == 0:
                 out["reason"] = "无回复或未写出 probe.txt"
             else:
                 out["reason"] = tail or "CLI 非正常退出"
@@ -833,7 +866,11 @@ def cmd_run_round(args: argparse.Namespace) -> dict:
                 return out
 
         # 实际模型记录与校验（D3）：不写 provider_config，只记录 + 与 --model 期望比对
-        actual_model = getattr(monitor, "model", None) or (adapter.session_model(sid) if sid else None) or parsed.get("model")
+        actual_model = (
+            getattr(monitor, "model", None)
+            or (adapter.session_model(sid) if (sid and hasattr(adapter, "session_model")) else None)
+            or parsed.get("model")
+        )
         model_warning = None
         if actual_model:
             fresh = load_state(repo)

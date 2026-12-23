@@ -1041,12 +1041,11 @@ def finish_round(
     raw_model = (state.get("session") or {}).get("model") or (
         (diag or {}).get("model") if isinstance(diag, dict) else None
     )
-    model_info = format_model_info(
-        raw_model,
-        executor=executor,
-        source=("actual" if raw_model else None),
-        verified=(True if raw_model else None),
-    )
+    if raw_model:
+        model_info = format_model_info(raw_model, executor=executor, source="actual", verified=True)
+    else:
+        # 适配器无法实测模型（如 agy）：回退到 --model 声明值（未实测）/ zcode 默认选择
+        model_info = predicted_model_info(state)
     logs_dir = os.path.join(state_dir(repo), "logs")
     os.makedirs(logs_dir, exist_ok=True)
     stamped = time.strftime("%Y%m%d-%H%M%S")
