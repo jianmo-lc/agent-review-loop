@@ -1167,7 +1167,7 @@ def build_env(cli_path: str) -> dict:
     return build_cli_env(cli_path)
 
 
-def build_command(*, cli, repo, prompt_arg, prompt_meta=None, sid=None, mode="yolo", marker=None, attach_paths=None, state=None):
+def build_command(*, cli, repo, prompt_arg, prompt_meta=None, sid=None, mode="yolo", marker=None, attach_paths=None, state=None, out_log=None, err_log=None):
     """argv for one headless zcode turn; --disallowed-tools Skill prevents ZCode from loading this skill."""
     cmd = cli_base_cmd(cli) + [
         "-p", prompt_arg, "--cwd", repo, "--json", "--mode", mode,

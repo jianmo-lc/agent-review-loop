@@ -267,18 +267,23 @@ def cmd_probe(args: argparse.Namespace) -> dict:
     try:
         cmd = adapter.build_command(
             cli=cli, repo=tmp, prompt_arg=prompt, prompt_meta={"mode": "inline", "bytes": len(prompt.encode("utf-8"))},
-            sid=None, mode="yolo", marker=None, attach_paths=[], state={},
+            sid=None, mode="yolo", marker=None, attach_paths=[], state={}, out_log=None, err_log=None,
         )
         try:
+            stdin_kw = (
+                {"input": prompt}
+                if getattr(adapter, "PROMPT_VIA_STDIN", False)
+                else {"stdin": subprocess.DEVNULL}
+            )
             proc = subprocess.run(
                 cmd,
                 cwd=tmp,
                 env=adapter.build_env(cli),
-                stdin=subprocess.DEVNULL,
                 capture_output=True,
                 text=True,
                 timeout=args.timeout_sec,
                 start_new_session=True,
+                **stdin_kw,
             )
         except subprocess.TimeoutExpired:
             return {"ok": False, "reason": "probe_timeout", "detail": f"probe 超过 {args.timeout_sec}s 未结束", "probeDir": tmp}
@@ -299,7 +304,11 @@ def cmd_probe(args: argparse.Namespace) -> dict:
             "reason": None,
         }
         if not ok:
-            if parsed.get("error_kind") == "login_required" or AUTH_ERROR_RE.search(tail):
+            classify_text = getattr(adapter, "classify_text", None)
+            tail_is_auth = (
+                classify_text(tail) == "login_required" if classify_text is not None else bool(AUTH_ERROR_RE.search(tail))
+            )
+            if parsed.get("error_kind") == "login_required" or tail_is_auth:
                 out["reason"] = "login_required: " + truncate_text(tail, 300)
             elif parsed.get("error_detail"):
                 out["reason"] = parsed["error_detail"]
@@ -570,9 +579,17 @@ def cmd_run_round(args: argparse.Namespace) -> dict:
         cmd = adapter.build_command(
             cli=cli, repo=repo, prompt_arg=prompt_arg, prompt_meta=prompt_meta,
             sid=sid, mode=getattr(args, "mode", "yolo"), marker=marker,
-            attach_paths=attach_paths, state=state,
+            attach_paths=attach_paths, state=state, out_log=run_log_abs, err_log=err_log_abs,
         )
         env = adapter.build_env(cli)
+        # 部分 CLI（codex）从 stdin 读 prompt：写临时文件重定向，避免管道阻塞
+        stdin_handle = subprocess.DEVNULL
+        stdin_tmp_path = None
+        if getattr(adapter, "PROMPT_VIA_STDIN", False):
+            fd, stdin_tmp_path = tempfile.mkstemp(prefix="review-loop-stdin-", suffix=".txt")
+            with os.fdopen(fd, "w", encoding="utf-8") as sf:
+                sf.write(prompt_arg)
+            stdin_handle = open(stdin_tmp_path, "rb")
         # 头部（含完整 prompt 的命令行）单独写 meta：err 日志只留 stderr 正文，避免污染鉴权关键词匹配
         with open(meta_log_abs, "w", encoding="utf-8") as meta_f:
             meta_f.write(
@@ -586,7 +603,7 @@ def cmd_run_round(args: argparse.Namespace) -> dict:
                     cmd,
                     cwd=repo,
                     env=env,
-                    stdin=subprocess.DEVNULL,
+                    stdin=stdin_handle,
                     stdout=out_f,
                     stderr=err_f,
                     start_new_session=True,
@@ -597,7 +614,22 @@ def cmd_run_round(args: argparse.Namespace) -> dict:
                     os.remove(prompt_tmp)
                 except OSError:
                     pass
+            if stdin_handle is not subprocess.DEVNULL:
+                try:
+                    stdin_handle.close()
+                except OSError:
+                    pass
+            if stdin_tmp_path:
+                try:
+                    os.remove(stdin_tmp_path)
+                except OSError:
+                    pass
             raise
+        if stdin_handle is not subprocess.DEVNULL:
+            try:
+                stdin_handle.close()
+            except OSError:
+                pass
         write_pid_file(
             repo,
             {
@@ -696,6 +728,11 @@ def cmd_run_round(args: argparse.Namespace) -> dict:
             if prompt_tmp:
                 try:
                     os.remove(prompt_tmp)
+                except OSError:
+                    pass
+            if stdin_tmp_path:
+                try:
+                    os.remove(stdin_tmp_path)
                 except OSError:
                     pass
 

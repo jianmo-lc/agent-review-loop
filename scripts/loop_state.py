@@ -1146,7 +1146,7 @@ def finish_round(
 
 
 def build_parser() -> argparse.ArgumentParser:
-    p = argparse.ArgumentParser(description="zcode-review-loop state manager")
+    p = argparse.ArgumentParser(description="agent-review-loop state manager (executors: zcode/codex/claude/agy/mcode)")
     sub = p.add_subparsers(dest="cmd", required=True)
 
     sp = sub.add_parser("init")
