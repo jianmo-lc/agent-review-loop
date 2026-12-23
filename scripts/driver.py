@@ -833,7 +833,7 @@ def cmd_run_round(args: argparse.Namespace) -> dict:
                 return out
 
         # 实际模型记录与校验（D3）：不写 provider_config，只记录 + 与 --model 期望比对
-        actual_model = getattr(monitor, "model", None) or (adapter.session_model(sid) if sid else None)
+        actual_model = getattr(monitor, "model", None) or (adapter.session_model(sid) if sid else None) or parsed.get("model")
         model_warning = None
         if actual_model:
             fresh = load_state(repo)
