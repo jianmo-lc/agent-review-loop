@@ -1,4 +1,6 @@
-# ZCode 适配细节（headless CLI）
+# ZCode 适配细节（headless CLI，默认执行器）
+
+本文件是 `agent-review-loop` 的 zcode 执行器参考。zcode 是唯一具备完整能力（锁 preflight、跨仓库全局排队锁、presence 检查、manual 降级通道、模型实测）的执行器；其余执行器只实现会话续聊 + 输出解析 + 会话日志监控，详见同目录 `codex.md` / `claude.md` / `agy.md` / `mcode.md`。
 
 ## CLI 定位与调用（本机实测 v0.18.4）
 
@@ -100,7 +102,7 @@ stdout 是单个多行 pretty-printed JSON 对象（exit 0 时）：
 
 ## ZCode 侧角色串台与 ~/.zcode 文件锁（实测事故与防线）
 
-- **角色串台**：ZCode CLI 会把 `~/.agents/skills` 下所有 skill 当作 `user/agents` 可见（`zcode.cjs skills list` 能列出 66 个，含 zcode-review-loop）。当 prompt/路径出现 `zcode-review-loop`、`[zcode-loop:...]` 字样时，模型会调用 Skill 工具加载同名 skill，把自己当审核方并拒绝实现（还会运行 `loop_state.py pause`）；一旦加载，同会话后续轮次要求“不要加载”仍可能继续拒绝。防线：
+- **角色串台**：ZCode CLI 会把 `~/.agents/skills` 下所有 skill 当作 `user/agents` 可见（`zcode.cjs skills list` 能列出 66 个，含本 skill）。当 prompt/路径出现 `agent-review-loop`、`zcode-review-loop`、`[review-loop:...]`、`[zcode-loop:...]` 字样时，模型会调用 Skill 工具加载同名 skill，把自己当审核方并拒绝实现（还会运行 `loop_state.py pause`）；一旦加载，同会话后续轮次要求“不要加载”仍可能继续拒绝。防线：
   1. `run-round` 传 `--disallowed-tools Skill`，从工具集里移除 Skill；
   2. 每轮指令首部追加【实现方角色声明】（你是实现方、禁止加载任何 skill/读其文件、禁止运行 loop 脚本、只改业务代码；旧文案里的 “zcode-review-loop 第 N 轮” 已改为 “第 N 轮代码审核结果”）；
   3. 子进程 env 带 `ZCODE_LOOP_ACTIVE=1`，`loop_state.py` / `zcode_cli.py` / `zcode_session.py` 的 `main` 检测到即拒绝执行（防它改 loop 状态）；
