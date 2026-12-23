@@ -1,16 +1,19 @@
-"""Shared helpers for the zcode-review-loop skill.
+#!/usr/bin/env python3
+"""ZCode executor adapter for agent-review-loop.
 
-Only Python stdlib is required here; ZCode headless CLI helpers live at the bottom.
+Native ZCode CLI integration: zcode.cjs -p --json [--resume], rollout parsing, session DB,
+~/.zcode lock preflight/cleanup, desktop/presence probes, model introspection and manual mode.
 """
 from __future__ import annotations
 
-import fnmatch
-import hashlib
+import argparse
+import contextlib
 import json
 import os
 import re
-import secrets
+import shlex
 import shutil
+import signal
 import sqlite3
 import subprocess
 import sys
@@ -18,39 +21,273 @@ import tempfile
 import time
 import urllib.parse
 
-STATE_DIR_NAME = ".zcode-review-loop"
-DEFAULT_MAX_ROUNDS = 8
-DEFAULT_LIMITS = {
-    "roundTimeoutSec": 55 * 60,
-    "stallQuietSec": 7 * 60,
-    "doneQuietSec": 45,
-    "wsQuietSec": 30,
+try:
+    import fcntl
+except ImportError:  # pragma: no cover - Windows
+    fcntl = None
+
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+
+from adapters import LogMonitor, base_env  # noqa: E402
+from common import (  # noqa: E402
+    AUTH_ERROR_RE,
+    HOST_SESSION_VARS,
+    LoopError,
+    StderrTail,
+    _load_json_dict,
+    classify_runtime_error,
+    clear_stop_flag,
+    extract_json_object,
+    format_model_info,
+    format_model_selection,
+    global_lock_path,
+    iso_now,
+    load_state,
+    matches_any,
+    now_ms,
+    pid_alive,
+    save_state,
+    state_dir,
+    state_path,
+    truncate_text,
+    zcode_db_path,
+    zcode_home,
+    zcode_rollout_dir,
+)
+
+PROBE_PROMPT = "请在当前目录新建文件 probe.txt，内容写 ok；然后只回复：完成"
+# 进程扫描不可用时的兜底阈值：rollout 近期有写入就视为「有在飞回合」
+BUSY_ROLLOUT_RECENT_SEC = 120.0
+# 剔除「上一轮自己刚结束」写入的宽限：mtime 落在上一轮完成时间 + 宽限内视为自己的产物
+BUSY_OWN_WRITE_GRACE_MS = 60_000
+# 看门狗 stall 提示里的主语
+STALL_SUBJECT = "rollout "
+
+EXECUTOR = "zcode"
+LABEL = "ZCode"
+CAPABILITIES = {
+    "session": True,
+    "rollout": True,
+    "lockPreflight": True,
+    "presence": True,
+    "manual": True,
+    "globalLock": True,
+    "errorClassification": True,
+    "modelActual": True,
 }
-# 跨仓库全局排队锁（D9）：ZCode CLI 自身在 ~/.zcode 上的文件锁是全局串行的，多项目并行会撞 8s 锁超时；
-# 多个 repo 的 run-round 通过这把独立的 flock 排队，而不是同时去撞 CLI 的锁。
-GLOBAL_LOCK_ENV = "ZCODE_LOOP_GLOBAL_LOCK"
-# 失败冷却（D11）：rate_limited / quota_exceeded 后一段时间内拒绝自动重试，避免连续撞限流/额度限制
-DEFAULT_FAILURE_COOLDOWN_SEC = 300.0
-FAILURE_COOLDOWN_RESULTS = ("rate_limited", "quota_exceeded")
-# 命令行 prompt 长度保护（D10）：超过上限时落临时文件，只把文件路径指针传给 CLI（对齐 agent-cast 做法）
-MAX_CLI_PROMPT_BYTES = 100_000
 
 
-class LoopError(RuntimeError):
-    pass
+def _lock_content(f) -> str:
+    try:
+        f.seek(0)
+        return f.read().strip()
+    except OSError:
+        return ""
 
 
-def now_ms() -> int:
-    return int(time.time() * 1000)
+@contextlib.contextmanager
+def global_lock(repo: str, marker: str, wait_sec: float = 0.0, poll_sec: float = 0.5):
+    """跨仓库全局排队锁（D9）：ZCode CLI 的 ~/.zcode 文件锁是全局串行的，多项目并行会撞 8s 锁超时。
+
+    wait_sec<=0：拿不到立刻抛 global_lock_busy；wait_sec>0：轮询排队直到拿到或超时（global_lock_timeout）。
+    锁内容只写本回合 {pid, repo, marker, startedAt}，释放时清空，方便其他项目看到谁在跑。
+    """
+    if fcntl is None:
+        raise LoopError("当前平台不支持 fcntl 文件锁，无法保证全局排队")
+    path = global_lock_path()
+    os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
+    f = open(path, "a+")
+    acquired = False
+    try:
+        try:
+            fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            acquired = True
+        except OSError:
+            holder = _lock_content(f)
+            if wait_sec <= 0:
+                raise LoopError(
+                    "global_lock_busy: 另一个项目的 ZCode 回合正在运行"
+                    + (f"（{holder}）" if holder else "")
+                    + "；ZCode CLI 的 ~/.zcode 锁是全局的，不能并发。稍后重试，或加 --wait-lock-sec <秒> 排队等待"
+                )
+            print(
+                time.strftime("%H:%M:%S"),
+                f"global lock busy; waiting up to {wait_sec:g}s ..."
+                + (f" holder={holder}" if holder else ""),
+                flush=True,
+            )
+            deadline = time.time() + wait_sec
+            last_note = time.time()
+            while True:
+                try:
+                    fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    acquired = True
+                    break
+                except OSError:
+                    now = time.time()
+                    if now >= deadline:
+                        holder = _lock_content(f)
+                        raise LoopError(
+                            f"global_lock_timeout: 等待全局 ZCode 锁超过 {wait_sec:g}s 仍未获得"
+                            + (f"（当前持有者：{holder}）" if holder else "")
+                            + "；pendingSend 尚未发送，稍后重新运行 run-round 即可（无需重新 prepare-send）"
+                        )
+                    if now - last_note >= 15.0:
+                        print(
+                            time.strftime("%H:%M:%S"),
+                            f"still waiting for global ZCode lock ({int(now - (deadline - wait_sec))}s/{wait_sec:g}s) ...",
+                            flush=True,
+                        )
+                        last_note = now
+                    time.sleep(min(poll_sec, max(0.05, deadline - now)))
+        f.seek(0)
+        f.truncate()
+        f.write(
+            json.dumps(
+                {"pid": os.getpid(), "repo": repo, "marker": marker, "startedAt": iso_now()},
+                ensure_ascii=False,
+            )
+            + "\n"
+        )
+        f.flush()
+        yield
+    finally:
+        try:
+            if acquired:
+                f.seek(0)
+                f.truncate()
+                f.flush()
+                fcntl.flock(f, fcntl.LOCK_UN)
+        except OSError:
+            pass
+        f.close()
 
 
-def iso_now() -> str:
-    return time.strftime("%Y-%m-%dT%H:%M:%S%z", time.localtime())
+def global_lock_info() -> dict:
+    """doctor 用：全局排队锁当前是否被占用、持有者是谁。"""
+    info: dict = {"path": global_lock_path(), "held": False, "holder": None}
+    if fcntl is None or not os.path.exists(info["path"]):
+        return info
+    try:
+        f = open(info["path"], "a+")
+    except OSError:
+        return info
+    try:
+        try:
+            fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            info["held"] = True
+            info["holder"] = _lock_content(f) or "locked"
+            return info
+        fcntl.flock(f, fcntl.LOCK_UN)
+        return info
+    finally:
+        f.close()
 
 
-def zcode_home() -> str:
-    return os.environ.get("ZCODE_HOME", os.path.expanduser("~/.zcode"))
 
+def lock_preflight(repo: str, cli_path: str, args: argparse.Namespace) -> tuple[bool, str, dict]:
+    """mark_sent 前的锁 preflight（D1/D2）：只对「空且命中启动锁 glob」的锁目录阻断。
+
+    非空锁目录=其他进程持有的活锁，只报告不阻断；0 字节文件自动不阻断。
+    桌面端进程默认只记入 info；--require-no-desktop 时运行中即阻断。
+    受控自清理：默认对满足安全闸门的残留空锁自动 rmdir（--no-auto-clean-locks 关闭）。
+    """
+    info: dict = {}
+    provider = provider_config_for(cli_path)
+    extra = [os.path.dirname(provider)] if provider else []
+
+    def _scan() -> list[dict]:
+        return [l for l in scan_zcode_locks(extra) if l.get("blocking")]
+
+    blocking = _scan()
+    if blocking and args.lock_grace_sec > 0 and all(
+        (l.get("ageSec") or 0) < args.lock_grace_sec for l in blocking
+    ):
+        time.sleep(args.lock_grace_sec)
+        blocking = _scan()
+    allow_desktop_clean = bool(getattr(args, "allow_desktop_clean", False))
+    desktop_min_age = float(getattr(args, "desktop_lock_min_age_sec", 15.0) or 0.0)
+    min_age = float(getattr(args, "lock_min_age_sec", 1.0) or 0.0)
+    if blocking and not getattr(args, "no_auto_clean_locks", False):
+        clean = clean_stale_zcode_locks(
+            extra,
+            min_age_sec=min_age,
+            allow_desktop=allow_desktop_clean,
+            desktop_min_age_sec=desktop_min_age,
+        )
+        info["autoClean"] = clean
+        if clean.get("cleaned"):
+            info["cleanedLocks"] = clean["cleaned"]
+            blocking = _scan()
+        # 桌面端运行 + --allow-desktop-clean：刚生成的空锁（< desktop_min_age）等到年龄阈值后再清一次
+        skipped = clean.get("skipped") or []
+        if (
+            blocking
+            and allow_desktop_clean
+            and clean.get("attempted")
+            and skipped
+            and all(str(s.get("reason", "")).startswith("too_young:") for s in skipped)
+        ):
+            youngest = min((l.get("ageSec") or 0.0) for l in blocking)
+            target_age = max(min_age, desktop_min_age)
+            wait = min(max(0.0, target_age - youngest), max(0.0, target_age))
+            if wait > 0:
+                print(
+                    time.strftime("%H:%M:%S"),
+                    f"waiting {wait:.1f}s for fresh stale locks to age before cleanup ...",
+                    flush=True,
+                )
+                time.sleep(wait + 0.2)
+                clean2 = clean_stale_zcode_locks(
+                    extra,
+                    min_age_sec=min_age,
+                    allow_desktop=allow_desktop_clean,
+                    desktop_min_age_sec=desktop_min_age,
+                )
+                info["autoCleanWait"] = {"waitedSec": round(wait + 0.2, 1), "clean": clean2}
+                if clean2.get("cleaned"):
+                    info["cleanedLocks"] = (info.get("cleanedLocks") or []) + clean2["cleaned"]
+                    blocking = _scan()
+    info["locksBlocking"] = [l["path"] for l in blocking]
+    if blocking:
+        lines = []
+        for l in blocking:
+            lines.append(
+                f"- {l['path']}（空锁目录，残留 {int(l.get('ageSec') or 0)}s）→ `rmdir '{l['path']}'`"
+            )
+        detail = (
+            "检测到残留 ZCode 启动锁（CLI 可能卡 Timed out ... lock）；"
+            "退出 ZCode 桌面端后执行清理：\n" + "\n".join(lines)
+        )
+        ac = info.get("autoClean")
+        if ac:
+            if ac.get("reason"):
+                detail += f"\n自动清理未执行：{AUTO_CLEAN_REASONS.get(ac['reason'], ac['reason'])}"
+                if ac.get("reason") == "desktop_running":
+                    detail += "（桌面端在跑时若确认安全，可加 --allow-desktop-clean 允许清理陈旧空锁后继续）"
+            elif ac.get("skipped"):
+                detail += "\n自动清理跳过：" + "；".join(
+                    f"{os.path.basename(s.get('path', ''))}({s.get('reason')})" for s in ac["skipped"][:5]
+                )
+            elif ac.get("cleaned"):
+                detail += f"\n已自动清理 {len(ac['cleaned'])} 个，但仍有残留锁"
+        return False, detail, info
+    desktop = desktop_zcode_processes()
+    info["desktop"] = desktop
+    if args.require_no_desktop and desktop.get("running"):
+        detail = (
+            f"ZCode 桌面端正在运行（pid: {', '.join(map(str, desktop.get('pids') or []))}）；"
+            "--require-no-desktop 要求退出 ZCode 桌面端后执行"
+        )
+        return False, detail, info
+    return True, "", info
+
+
+
+# ===========================================================================
+# ZCode-specific helpers (moved from zcode_common.py)
+# ===========================================================================
 
 def zcode_db_path() -> str:
     return os.environ.get("ZCODE_DB_PATH", os.path.join(zcode_home(), "cli", "db", "db.sqlite"))
@@ -58,231 +295,6 @@ def zcode_db_path() -> str:
 
 def zcode_rollout_dir() -> str:
     return os.environ.get("ZCODE_ROLLOUT_DIR", os.path.join(zcode_home(), "cli", "rollout"))
-
-
-def state_dir(repo: str) -> str:
-    return os.path.join(repo, STATE_DIR_NAME)
-
-
-def state_path(repo: str) -> str:
-    return os.path.join(state_dir(repo), "state.json")
-
-
-def ensure_state_dirs(repo: str) -> None:
-    for sub in ("", "reviews", "prompts", "logs"):
-        os.makedirs(os.path.join(state_dir(repo), sub), exist_ok=True)
-
-
-def load_state(repo: str) -> dict:
-    path = state_path(repo)
-    if not os.path.exists(path):
-        raise LoopError(f"未找到循环状态文件：{path}（先运行 loop_state.py init）")
-    with open(path, "r", encoding="utf-8") as f:
-        return json.load(f)
-
-
-def save_state(repo: str, state: dict) -> None:
-    ensure_state_dirs(repo)
-    path = state_path(repo)
-    tmp = path + ".tmp"
-    with open(tmp, "w", encoding="utf-8") as f:
-        json.dump(state, f, ensure_ascii=False, indent=2)
-        f.write("\n")
-    os.replace(tmp, path)
-
-
-def git(repo: str, *args: str, check: bool = True) -> subprocess.CompletedProcess:
-    proc = subprocess.run(
-        ["git", *args],
-        cwd=repo,
-        capture_output=True,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
-    )
-    if check and proc.returncode != 0:
-        raise LoopError(f"git {' '.join(args)} 失败：{proc.stderr.strip() or proc.stdout.strip()}")
-    return proc
-
-
-def is_git_repo(repo: str) -> bool:
-    if not os.path.isdir(repo):
-        return False
-    proc = subprocess.run(
-        ["git", "rev-parse", "--is-inside-work-tree"],
-        cwd=repo,
-        capture_output=True,
-        text=True,
-    )
-    return proc.returncode == 0 and proc.stdout.strip() == "true"
-
-
-def git_head(repo: str) -> str:
-    return git(repo, "rev-parse", "HEAD").stdout.strip()
-
-
-def ensure_git_exclude(repo: str) -> None:
-    proc = git(repo, "rev-parse", "--git-path", "info/exclude", check=False)
-    if proc.returncode != 0:
-        return
-    rel = proc.stdout.strip()
-    if not rel:
-        return
-    path = rel if os.path.isabs(rel) else os.path.join(repo, rel)
-    os.makedirs(os.path.dirname(path), exist_ok=True)
-    existing = ""
-    if os.path.exists(path):
-        with open(path, "r", encoding="utf-8", errors="replace") as f:
-            existing = f.read()
-    entry = f"/{STATE_DIR_NAME}/"
-    if entry not in existing.splitlines():
-        with open(path, "a", encoding="utf-8") as f:
-            if existing and not existing.endswith("\n"):
-                f.write("\n")
-            f.write(entry + "\n")
-
-
-def matches_any(path: str, patterns: list[str]) -> bool:
-    for pat in patterns or []:
-        if not pat:
-            continue
-        p = pat.rstrip("/")
-        if fnmatch.fnmatch(path, p) or fnmatch.fnmatch(path, p + "/**"):
-            return True
-        if path == p or path.startswith(p + "/"):
-            return True
-        if pat.endswith("/**"):
-            prefix = pat[:-3].rstrip("/")
-            if path == prefix or path.startswith(prefix + "/"):
-                return True
-    return False
-
-
-def is_state_path(path: str) -> bool:
-    return path == STATE_DIR_NAME or path.startswith(STATE_DIR_NAME + "/")
-
-
-def git_status_entries(repo: str) -> list[tuple[str, str]]:
-    proc = subprocess.run(
-        ["git", "status", "--porcelain=v1", "-z", "--untracked-files=all"],
-        cwd=repo,
-        capture_output=True,
-    )
-    if proc.returncode != 0:
-        return []
-    data = proc.stdout.decode("utf-8", errors="surrogateescape")
-    tokens = data.split("\0")
-    entries: list[tuple[str, str]] = []
-    i = 0
-    while i < len(tokens):
-        tok = tokens[i]
-        i += 1
-        if not tok:
-            continue
-        if len(tok) < 4:
-            continue
-        status = tok[:2]
-        path = tok[3:]
-        if status[0] in ("R", "C") or status[1] in ("R", "C"):
-            if i < len(tokens) and tokens[i]:
-                i += 1
-        entries.append((status, path))
-    return entries
-
-
-def file_sha256(abs_path: str) -> str:
-    try:
-        if os.path.islink(abs_path):
-            return "LINK:" + hashlib.sha256(os.readlink(abs_path).encode()).hexdigest()
-        if not os.path.exists(abs_path):
-            return "MISSING"
-        if os.path.isdir(abs_path):
-            return "DIR"
-        h = hashlib.sha256()
-        with open(abs_path, "rb") as f:
-            for chunk in iter(lambda: f.read(256 * 1024), b""):
-                h.update(chunk)
-        return h.hexdigest()
-    except OSError:
-        return "UNREADABLE"
-
-
-def snapshot_workspace(repo: str, excludes: list[str] | None = None) -> dict[str, dict]:
-    excludes = excludes or []
-    out: dict[str, dict] = {}
-    for status, path in git_status_entries(repo):
-        if is_state_path(path) or matches_any(path, excludes):
-            continue
-        out[path] = {
-            "status": status,
-            "sha256": file_sha256(os.path.join(repo, path)),
-        }
-    return out
-
-
-def scope_files(repo: str, state: dict) -> dict:
-    baseline = state.get("baseline") or {}
-    base_head = baseline.get("head")
-    mode = baseline.get("mode", "future")
-    excludes = list(state.get("excludePatterns") or [])
-    excludes.append(f"{STATE_DIR_NAME}/**")
-    base_files = baseline.get("files") or {}
-
-    candidates: set[str] = set()
-    if base_head:
-        proc = git(repo, "diff", "--name-only", "-z", base_head, check=False)
-        if proc.returncode == 0:
-            for p in proc.stdout.split("\0"):
-                if p:
-                    candidates.add(p)
-    # 未跟踪文件也要纳入（git diff 不会包含）
-    for status, path in git_status_entries(repo):
-        if status == "??":
-            candidates.add(path)
-
-    files = []
-    for path in sorted(candidates):
-        if is_state_path(path) or matches_any(path, excludes):
-            continue
-        abs_path = os.path.join(repo, path)
-        sha = file_sha256(abs_path)
-        base = base_files.get(path)
-        if mode == "current":
-            include = True
-        else:
-            include = base is None or base.get("sha256") != sha
-        if include:
-            files.append({"path": path, "sha256": sha})
-
-    head_now = git_head(repo) if is_git_repo(repo) else None
-    return {
-        "baseHead": base_head,
-        "currentHead": head_now,
-        "mode": mode,
-        "count": len(files),
-        "files": [f["path"] for f in files],
-    }
-
-
-def workspace_digest(repo: str) -> tuple[str, list[str]]:
-    h = hashlib.sha256()
-    paths = []
-    for status, path in git_status_entries(repo):
-        if is_state_path(path):
-            continue
-        paths.append(path)
-        h.update(path.encode("utf-8", errors="replace"))
-        h.update(status.encode("utf-8", errors="replace"))
-        h.update(file_sha256(os.path.join(repo, path)).encode())
-    return h.hexdigest(), paths
-
-
-def new_loop_id() -> str:
-    return secrets.token_hex(3)
-
-
-def new_marker(loop_id: str, kind: str, round_no: int) -> str:
-    return f"[zcode-loop:{loop_id}:{kind}:r{round_no}:{secrets.token_hex(2)}]"
 
 
 # ---------------------------------------------------------------------------
@@ -385,132 +397,11 @@ def presence_pids(session_id: str) -> list[dict]:
     return out
 
 
-def format_model_selection(sel: dict) -> str | None:
-    """{"providerId","modelId","options":{"reasoningLevel"}} → provider/model[$level]。"""
-    if not isinstance(sel, dict):
-        return None
-    p, m = sel.get("providerId"), sel.get("modelId")
-    if not p or not m:
-        return None
-    s = f"{p}/{m}"
-    opts = sel.get("options")
-    level = opts.get("reasoningLevel") if isinstance(opts, dict) else sel.get("reasoningLevel")
-    return f"{s}${level}" if level else s
-
-
-def parse_model_spec(spec: str) -> dict:
-    """"p/m$max" → {"providerId","modelId","reasoningLevel"}。"""
-    if not spec or "/" not in spec:
-        raise LoopError(f"--model 需要 provider/model[$level] 形式，收到：{spec!r}")
-    base, _, level = spec.partition("$")
-    provider, _, model = base.partition("/")
-    if not provider or not model:
-        raise LoopError(f"--model 需要 provider/model[$level] 形式，收到：{spec!r}")
-    return {"providerId": provider, "modelId": model, "reasoningLevel": level or None}
-
-
-def model_matches(actual: str | None, expected: str) -> bool:
-    """expected 中给出的维度（provider/model/level）必须与 actual 一致；actual 缺失视为不符。"""
-    if not actual:
-        return False
-    try:
-        a = parse_model_spec(actual)
-        e = parse_model_spec(expected)
-    except LoopError:
-        return False
-    return all(a.get(k) == e[k] for k in ("providerId", "modelId", "reasoningLevel") if e.get(k))
-
-
-def _load_json_dict(path: str) -> dict:
-    try:
-        with open(path, "r", encoding="utf-8") as f:
-            data = json.load(f)
-        return data if isinstance(data, dict) else {}
-    except (OSError, ValueError):
-        return {}
-
-
-def provider_display_name(provider_id: str | None) -> str | None:
-    """尽力把 providerId 映射成可读名称（个人 provider 规则 → 桌面端配置 → 内置模板/账号 provider）。"""
-    pid = (provider_id or "").strip()
-    if not pid:
-        return None
-    home = zcode_home()
-    # 1) 个人 provider 规则（~/.zcode/v2/provider_config.json）
-    cfg = _load_json_dict(os.path.join(home, "v2", "provider_config.json")).get("config") or {}
-    rules = ((cfg.get("providerConfigRules") or {}).get("providerRules")) or []
-    if isinstance(rules, list):
-        for r in rules:
-            if isinstance(r, dict) and r.get("providerId") == pid and r.get("providerName"):
-                return str(r["providerName"])
-    # 2) 桌面端 config.json 的 provider 段（builtin:xxx / 自定义）
-    desk = _load_json_dict(os.path.join(home, "v2", "config.json")).get("provider") or {}
-    if isinstance(desk, dict):
-        for key in (pid, f"builtin:{pid}"):
-            ent = desk.get(key)
-            if isinstance(ent, dict) and ent.get("name"):
-                return str(ent["name"])
-    # 3) ZCode 内置 provider 定义（模板 / 账号型 provider）
-    builtin_paths = [
-        os.environ.get("ZCODE_BUILTIN_CONFIG_FILE") or "",
-        "/Applications/ZCode.app/Contents/Resources/config/provider/zcode-builtin.json",
-    ]
-    for bp in builtin_paths:
-        if not bp:
-            continue
-        b = _load_json_dict(bp).get("config") or {}
-        prules = b.get("providerConfigRules") or {}
-        for r in prules.get("providerRules") or []:
-            if isinstance(r, dict) and r.get("providerId") == pid and r.get("providerName"):
-                return str(r["providerName"])
-        for t in prules.get("templateRules") or []:
-            if isinstance(t, dict) and t.get("templateId") == pid:
-                names = t.get("templateNameMap") or {}
-                nm = names.get("zh-CN") or names.get("en-US") or t.get("templateName")
-                if nm:
-                    return str(nm)
-    return None
-
-
-def format_model_info(raw: str | None) -> dict:
-    """provider/model[$level] → 结构化模型信息（汇报模型服务商/模型/强度用）；缺失字段为 None，不编造。"""
-    raw_s = (raw or "").strip() or None
-    info = {
-        "raw": raw_s,
-        "providerId": None,
-        "providerName": None,
-        "modelId": None,
-        "reasoningLevel": None,
-        "display": None,
-    }
-    if not raw_s:
-        info["display"] = "未知（尚未取得实际模型）"
-        return info
-    try:
-        parsed = parse_model_spec(raw_s)
-        info["providerId"] = parsed.get("providerId")
-        info["modelId"] = parsed.get("modelId")
-        info["reasoningLevel"] = parsed.get("reasoningLevel")
-    except LoopError:
-        info["modelId"] = raw_s
-    if info["providerId"]:
-        info["providerName"] = provider_display_name(info["providerId"])
-    if info["providerName"] and info["providerId"]:
-        prov_txt = f"{info['providerName']}（{info['providerId']}）"
-    else:
-        prov_txt = info["providerName"] or info["providerId"] or "未知服务商"
-    model_txt = info["modelId"] or "未知模型"
-    level_txt = info["reasoningLevel"] or "未指定/未知"
-    info["display"] = f"{prov_txt} / {model_txt} / 强度 {level_txt}"
-    return info
-
-
 def default_model_selection() -> str | None:
     """~/.zcode/v2/provider_config.json 的默认模型选择（provider/model[$level]）；读不到返回 None。"""
     cfg = _load_json_dict(os.path.join(zcode_home(), "v2", "provider_config.json")).get("config") or {}
     sel = cfg.get("defaultModelSelection")
     return format_model_selection(sel) if isinstance(sel, dict) else None
-
 
 def list_sessions(workspace: str, include_subagents: bool = False, include_archived: bool = False) -> list[dict]:
     ws = os.path.realpath(workspace)
@@ -718,20 +609,6 @@ def rollout_mtime(rollout_path: str) -> float:
         return 0.0
 
 
-# ---------------------------------------------------------------------------
-# ZCode headless CLI helpers (bundled zcode.cjs / standalone zcode)
-# ---------------------------------------------------------------------------
-
-# 宿主会话变量：不清洗的话，派出去的 ZCode 子进程可能认为自己在宿主会话里而拒绝/误判
-HOST_SESSION_VARS: tuple[str, ...] = (
-    "ANTIGRAVITY_AGENT",
-    "ANTIGRAVITY_CONVERSATION_ID",
-    "CLAUDECODE",
-    "CLAUDE_CODE_ENTRYPOINT",
-    "CODEX_THREAD_ID",
-    "CODEX_CI",
-    "CODEX_SANDBOX",
-)
 AUTH_ERROR_RE = re.compile(
     r"login|sign.?in|登录|authenticat|unauthori[sz]ed|api.?key|not logged in",
     re.I,
@@ -744,31 +621,6 @@ LOCK_TIMEOUT_RE = re.compile(
     r"|zcode-builtin-refresh\.json\.lock|marketplace\.json\.lock",
     re.I,
 )
-# 运行中错误分类（D6）：quota 只认强短语/结构化 error；429 必须带限流语境
-QUOTA_ERROR_RE = re.compile(
-    r"insufficient[_ ]?(user[_ ])?quota|insufficient[_ ]?balance|预扣费额度|剩余额度|余额不足|欠费"
-    r"|exceeded your current quota|payment[_ ]?required",
-    re.I,
-)
-RATE_LIMIT_RE = re.compile(
-    r"rate[_ -]?limit|too many requests|请求过于频繁|限流"
-    r"|(?:http|status|code)[^\n]{0,12}\b429\b|\b429\s+too\s+many",
-    re.I,
-)
-RUNTIME_AUTH_RE = re.compile(r"invalid[_ ]?api[_ ]?key|unauthori[sz]ed|\b401\b|not logged in", re.I)
-
-
-def classify_runtime_error(text: str) -> str | None:
-    """运行中/退出后错误分类；优先级 quota_exceeded > login_required > rate_limited。"""
-    t = text or ""
-    if QUOTA_ERROR_RE.search(t):
-        return "quota_exceeded"
-    if RUNTIME_AUTH_RE.search(t):
-        return "login_required"
-    if RATE_LIMIT_RE.search(t):
-        return "rate_limited"
-    return None
-
 
 # CLI 启动锁判定（D1）：阻断 = isDir and empty 且 rel 命中以下 glob；0 字节文件自动不阻断
 CLI_STARTUP_LOCK_GLOBS = (
@@ -1089,75 +941,6 @@ def clean_stale_zcode_locks(
     info["remainingBlocking"] = [l["path"] for l in scan_zcode_locks(extra_dirs) if l.get("blocking")]
     return info
 
-
-def global_lock_path() -> str:
-    """跨仓库全局排队锁文件路径；ZCODE_LOOP_GLOBAL_LOCK 可覆盖（测试/隔离用）。"""
-    override = os.environ.get(GLOBAL_LOCK_ENV)
-    if override:
-        return os.path.abspath(os.path.expanduser(override))
-    return os.path.join(os.path.expanduser("~"), ".zcode-review-loop", "global.lock")
-
-
-def prepare_cli_prompt(prompt: str, max_bytes: int | None = None) -> tuple[str, str | None, dict]:
-    """命令行 prompt 长度保护（D10）：超过上限时写入临时文件，只把文件路径指针传给 CLI。
-
-    返回 (arg_text, temp_path, meta)；meta = {mode: "inline"|"file", bytes, maxBytes[, path]}。
-    上限取 max_bytes → 环境变量 ZCODE_LOOP_MAX_PROMPT_BYTES → MAX_CLI_PROMPT_BYTES；<=0 关闭保护。
-    """
-    if max_bytes is None:
-        env = os.environ.get("ZCODE_LOOP_MAX_PROMPT_BYTES")
-        try:
-            limit = int(env) if env not in (None, "") else MAX_CLI_PROMPT_BYTES
-        except ValueError:
-            limit = MAX_CLI_PROMPT_BYTES
-    else:
-        limit = int(max_bytes)
-    raw = prompt or ""
-    size = len(raw.encode("utf-8"))
-    meta: dict = {"mode": "inline", "bytes": size, "maxBytes": limit}
-    if limit <= 0 or size <= limit:
-        return raw, None, meta
-    fd, path = tempfile.mkstemp(prefix="zcode-loop-prompt-", suffix=".txt")
-    with os.fdopen(fd, "w", encoding="utf-8") as f:
-        f.write(raw)
-    meta.update({"mode": "file", "path": path})
-    arg = (
-        f"完整任务内容较长（{size} 字节，超过命令行上限 {limit} 字节），已写入文件 {path}。"
-        "请先完整读取该文件，并严格按其中的全部要求执行；不要修改或删除该文件。"
-    )
-    return arg, path, meta
-
-
-def failure_cooldown_sec(state: dict) -> float:
-    """失败冷却时长（秒）：环境变量 ZCODE_LOOP_FAILURE_COOLDOWN_SEC → state.limits.failureCooldownSec → 300s。"""
-    env = os.environ.get("ZCODE_LOOP_FAILURE_COOLDOWN_SEC")
-    if env not in (None, ""):
-        try:
-            return max(0.0, float(env))
-        except ValueError:
-            pass
-    limits = (state or {}).get("limits") or {}
-    try:
-        return max(0.0, float(limits.get("failureCooldownSec", DEFAULT_FAILURE_COOLDOWN_SEC)))
-    except (TypeError, ValueError):
-        return DEFAULT_FAILURE_COOLDOWN_SEC
-
-
-def active_failure_cooldown(state: dict, now: int | None = None) -> dict | None:
-    """仍在生效的失败冷却记录（附 remainingSec）；没有或已过期返回 None。"""
-    fc = (state or {}).get("failureCooldown")
-    if not isinstance(fc, dict):
-        return None
-    try:
-        until = int(fc.get("untilMs") or 0)
-    except (TypeError, ValueError):
-        return None
-    cur = int(now if now is not None else now_ms())
-    if until <= cur:
-        return None
-    return {**fc, "remainingSec": round((until - cur) / 1000.0, 1)}
-
-
 def default_cli_path() -> str | None:
     if sys.platform == "darwin":
         cand = "/Applications/ZCode.app/Contents/Resources/glm/zcode.cjs"
@@ -1227,39 +1010,6 @@ def build_cli_env(cli_path: str) -> dict:
     return env
 
 
-def extract_json_object(text: str) -> dict:
-    """解析 stdout 里的顶层 JSON 对象，容忍前后噪声。
-
-    优先返回含 response/sessionId 键的对象（真实 --json 输出是 pretty-print 嵌套对象，
-    从尾部反向扫会误取最内层如 projection）；找不到时退回扫到的第一个 dict。
-    """
-    cleaned = (text or "").strip()
-    if not cleaned:
-        return {}
-    decoder = json.JSONDecoder()
-    fallback: dict | None = None
-    pos = 0
-    n = len(cleaned)
-    while pos < n:
-        idx = cleaned.find("{", pos)
-        if idx == -1:
-            break
-        try:
-            obj, end = decoder.raw_decode(cleaned, idx)
-        except ValueError:
-            pos = idx + 1
-            continue
-        if isinstance(obj, dict):
-            if "response" in obj or "sessionId" in obj:
-                return obj
-            if fallback is None:
-                fallback = obj
-            pos = max(end, idx + 1)
-        else:
-            pos = idx + 1
-    return fallback or {}
-
-
 def find_newest_rollout_with_marker(rollout_dir: str, marker: str, since_ts: float) -> str | None:
     """在 rollout 目录里找 mtime>=since_ts 且最新 marker 条目命中的 rollout 文件（首轮还不知道 sessionId 时用）。"""
     if not os.path.isdir(rollout_dir):
@@ -1303,142 +1053,6 @@ def cli_process_lines() -> list[str]:
 
 def marker_process_alive(marker: str) -> bool:
     return any(marker in ln for ln in cli_process_lines())
-
-
-def truncate_text(text: str, max_len: int = 2000) -> str:
-    if text is None:
-        return ""
-    return text if len(text) <= max_len else text[:max_len] + "\n…(truncated)"
-
-
-# ---------------------------------------------------------------------------
-# 回合运行期产物：run.pid / stop.requested / 增量扫描器 / 残留检查
-# ---------------------------------------------------------------------------
-
-def _atomic_write_json(path: str, data: dict) -> None:
-    os.makedirs(os.path.dirname(path), exist_ok=True)
-    tmp = path + ".tmp"
-    with open(tmp, "w", encoding="utf-8") as f:
-        json.dump(data, f, ensure_ascii=False, indent=2)
-        f.write("\n")
-    os.replace(tmp, path)
-
-
-def pid_alive(pid: int) -> bool:
-    if not pid or int(pid) <= 0:
-        return False
-    try:
-        os.kill(int(pid), 0)
-        return True
-    except ProcessLookupError:
-        return False
-    except PermissionError:
-        return True
-    except OSError:
-        return False
-
-
-def pgid_alive(pgid: int) -> bool:
-    if not pgid or int(pgid) <= 0:
-        return False
-    try:
-        os.killpg(int(pgid), 0)
-        return True
-    except ProcessLookupError:
-        return False
-    except PermissionError:
-        return True
-    except OSError:
-        return False
-
-
-def pid_file_path(repo: str) -> str:
-    return os.path.join(state_dir(repo), "run.pid")
-
-
-def read_pid_file(repo: str) -> dict | None:
-    """读 <state>/run.pid；缺失/坏 JSON 返回 None。"""
-    try:
-        with open(pid_file_path(repo), "r", encoding="utf-8") as f:
-            data = json.load(f)
-        return data if isinstance(data, dict) else None
-    except (OSError, ValueError):
-        return None
-
-
-def write_pid_file(repo: str, data: dict) -> None:
-    _atomic_write_json(pid_file_path(repo), data)
-
-
-def update_pid_file(repo: str, **fields) -> None:
-    """读-改-写 run.pid（endedAt/endResult）；文件不存在时是 no-op。"""
-    data = read_pid_file(repo)
-    if data is None:
-        return
-    data.update(fields)
-    _atomic_write_json(pid_file_path(repo), data)
-
-
-def stop_flag_path(repo: str) -> str:
-    return os.path.join(state_dir(repo), "stop.requested")
-
-
-def write_stop_flag(repo: str) -> None:
-    _atomic_write_json(stop_flag_path(repo), {"requestedAtMs": now_ms(), "requestedAt": iso_now()})
-
-
-def stop_requested(repo: str) -> bool:
-    return os.path.exists(stop_flag_path(repo))
-
-
-def clear_stop_flag(repo: str) -> None:
-    try:
-        os.remove(stop_flag_path(repo))
-    except OSError:
-        pass
-
-
-def runtime_residue(repo: str) -> dict:
-    """run-round 残留检查：run.pid 内容、进程是否仍活、presence 活 pid。"""
-    pidf = read_pid_file(repo)
-    alive = False
-    if pidf and pidf.get("endedAt") is None:
-        alive = (
-            pid_alive(int(pidf.get("pythonPid") or 0))
-            or pid_alive(int(pidf.get("childPid") or 0))
-            or pgid_alive(int(pidf.get("childPgid") or 0))
-        )
-    pres: list[dict] = []
-    try:
-        state = load_state(repo)
-        sid = (state.get("session") or {}).get("id")
-        if sid:
-            pres = [p for p in presence_pids(sid) if p.get("alive")]
-    except Exception:
-        pass
-    return {"runPid": pidf, "runPidAlive": alive, "presencePidsAlive": pres}
-
-
-def diff_snapshots(before: dict, after: dict) -> dict:
-    """两个 workspace 快照（path → {status, sha256}）的差异：added/modified/removed。"""
-    return {
-        "added": sorted(p for p in after if p not in before),
-        "modified": sorted(
-            p for p in after if p in before and after[p].get("sha256") != before[p].get("sha256")
-        ),
-        "removed": sorted(p for p in before if p not in after),
-    }
-
-
-def git_tracked_files(repo: str, paths: list[str]) -> set[str]:
-    """paths 中被 git 跟踪的子集（用于把「本轮才变脏的已跟踪文件」从 added 归位到 modified）。"""
-    if not paths:
-        return set()
-    proc = git(repo, "ls-files", "--", *paths, check=False)
-    if proc.returncode != 0:
-        return set()
-    return {ln for ln in proc.stdout.splitlines() if ln}
-
 
 class RolloutTail:
     """按字节 offset 增量读 rollout jsonl；跨轮询保留不完整行缓冲（单行 >1MB 不卡死）；文件变小则从头重读。"""
@@ -1534,51 +1148,295 @@ class RolloutTail:
         }
 
 
-class StderrTail:
-    """按 offset 增量读 err 日志；按 \\n 切行，尾部不完整行保留；bytes 累计。"""
+# ===========================================================================
+# Adapter interface (consumed by driver.py / loop_state.py)
+# ===========================================================================
 
-    def __init__(self, path: str):
-        self.path = path
-        self.offset = 0
-        self.bytes = 0
-        self.errors_by_type: dict[str, int] = {}
+SESSION_ID_RE = re.compile(r"^sess_[A-Za-z0-9-]+$")
+
+
+def resolve_binary() -> str:
+    return resolve_cli_path()
+
+
+def binary_version(cli_path: str) -> str | None:
+    return cli_version(cli_path)
+
+
+def build_env(cli_path: str) -> dict:
+    return build_cli_env(cli_path)
+
+
+def build_command(*, cli, repo, prompt_arg, prompt_meta=None, sid=None, mode="yolo", marker=None, attach_paths=None, state=None):
+    """argv for one headless zcode turn; --disallowed-tools Skill prevents ZCode from loading this skill."""
+    cmd = cli_base_cmd(cli) + [
+        "-p", prompt_arg, "--cwd", repo, "--json", "--mode", mode,
+        "--disallowed-tools", "Skill",
+    ]
+    if sid:
+        cmd += ["--resume", sid]
+    for abs_att in attach_paths or []:
+        cmd += ["--attach", abs_att]
+    return cmd
+
+
+def parse_output(*, out_text, err_text, returncode, marker=None, sid=None, monitor=None):
+    """Normalize zcode.cjs --json stdout/stderr into the driver result dict."""
+    data = extract_json_object(out_text)
+    response = str(data.get("response") or "").strip()
+    returned_sid = data.get("sessionId")
+    # err 日志只有 stderr 正文（头部在 .meta），可直接用于鉴权/错误关键词匹配
+    tail = (out_text.strip() + "\n" + err_text.strip())[-500:]
+    if returncode != 0 or not response:
+        m = LOCK_TIMEOUT_RE.search(tail)
+        if m:
+            return {
+                "ok": False,
+                "response": "",
+                "session_id": returned_sid,
+                "error_kind": "lock_timeout",
+                "error_detail": (
+                    "ZCode CLI 启动被 ~/.zcode 文件锁超时卡住（常见于另一个 ZCode 回合/项目正在运行，"
+                    "或桌面端刷新残留的 *.lock 目录）：" + m.group(0)
+                ),
+            }
+        if AUTH_ERROR_RE.search(tail):
+            return {
+                "ok": False,
+                "response": "",
+                "session_id": returned_sid,
+                "error_kind": "login_required",
+                "error_detail": "ZCode 未登录或鉴权失败：" + tail[-300:],
+            }
+        # 退出后补分类（D6）：快速失败场景优先 rollout 结构化 error，再兜 stderr 关键词
+        rollout_errors = getattr(monitor, "rollout_errors", None) or []
+        rt = (rollout_errors[-1].get("kind") if rollout_errors else None) or classify_runtime_error(
+            err_text[-4000:]
+        )
+        if rt in ("quota_exceeded", "rate_limited", "login_required"):
+            src = "rollout error" if (rollout_errors and rollout_errors[-1].get("kind") == rt) else "stderr"
+            msg = (
+                (rollout_errors[-1].get("message") if rollout_errors else None)
+                or getattr(monitor, "last_error", None)
+                or tail[-300:]
+            )
+            return {
+                "ok": False,
+                "response": "",
+                "session_id": returned_sid,
+                "error_kind": rt,
+                "error_detail": f"CLI 退出（code={returncode}）前报 {rt}（{src}）：{msg}",
+            }
+        res = "cli_failed" if returncode != 0 else "bad_json"
+        return {
+            "ok": False,
+            "response": "",
+            "session_id": returned_sid,
+            "error_kind": res,
+            "error_detail": tail[-400:] or "CLI 无有效输出",
+        }
+    return {"ok": True, "response": response, "session_id": returned_sid}
+
+
+def session_id_valid(sid) -> bool:
+    return isinstance(sid, str) and bool(SESSION_ID_RE.match(sid))
+
+
+def bind_session(fresh: dict, sid: str, repo: str) -> None:
+    sess = fresh.setdefault("session", {})
+    sess["id"] = sid
+    sess["directory"] = repo
+    sess["ownedByLoop"] = True
+    sess["rolloutPath"] = rollout_path_for(sid)
+
+
+def find_session_by_marker(marker: str, since_ms: int) -> str | None:
+    con = _connect_ro()
+    try:
+        row = con.execute(
+            """
+            SELECT session_id FROM message
+            WHERE instr(data, ?) > 0 AND time_created >= ?
+            ORDER BY time_created DESC LIMIT 1
+            """,
+            (marker, int(since_ms) - 60_000),
+        ).fetchone()
+    finally:
+        con.close()
+    return row["session_id"] if row else None
+
+
+def latest_marker_entry(rollout: str, marker: str) -> dict | None:
+    return find_latest_marker_entry(rollout, marker)
+
+
+def manual_next_step(state: dict, marker: str | None) -> str:
+    session = state.get("session") or {}
+    target = session.get("title") or session.get("id") or "(未知会话)"
+    return (
+        f"请用户确认目标会话「{target}」后手动粘贴发送；发送后运行 "
+        "zcode_session.py delivered --session <sid> --marker <marker> --wait 10 确认送达，"
+        "再 loop_state.py mark-sent --via manual 与 mark-delivered，最后后台运行 driver.py wait-round"
+    )
+
+
+class ZcodeMonitor:
+    """Watchdog monitor for zcode: rollout jsonl + stderr log."""
+
+    def __init__(self, *, marker: str, rollout: str | None, started: float, err_log: str):
+        self.marker = marker
+        self.rollout = rollout
+        self.started = started
+        self.rollout_tail = RolloutTail(rollout) if rollout else None
+        self.stderr_tail = StderrTail(err_log)
+        self.model: str | None = None
+        self.rollout_errors: list[dict] = []
+        self.errors: list[dict] = []
         self.last_error: str | None = None
-        self._buf = b""
+        self._buf_err: dict[str, int] = {}
 
-    def note(self, kind: str | None, line: str) -> None:
-        if kind:
-            self.errors_by_type[kind] = self.errors_by_type.get(kind, 0) + 1
-            self.last_error = line
+    def _note(self, kind: str, msg: str) -> None:
+        self.errors.append({"kind": kind, "message": msg[:300], "at": iso_now()})
+        self.last_error = msg[:300]
+        self.stderr_tail.note(kind, msg[:300])
 
-    def poll(self) -> list[str]:
-        try:
-            size = os.path.getsize(self.path)
-        except OSError:
-            return []
-        if size < self.offset:
-            self.offset = 0
-            self._buf = b""
-        if size == self.offset:
-            return []
-        try:
-            with open(self.path, "rb") as f:
-                f.seek(self.offset)
-                data = f.read(min(size - self.offset, 1 << 20))
-        except OSError:
-            return []
-        if not data:
-            return []
-        self.offset += len(data)
-        self.bytes += len(data)
-        self._buf += data
-        lines = self._buf.split(b"\n")
-        self._buf = lines.pop()  # 尾部不完整行保留
-        out = []
-        for raw in lines:
-            s = raw.decode("utf-8", errors="replace").strip()
-            if s:
-                out.append(s)
-        return out
+    def poll(self) -> list[dict]:
+        events: list[dict] = []
+        if self.rollout_tail is None:
+            found = find_newest_rollout_with_marker(zcode_rollout_dir(), self.marker, self.started - 2)
+            if found:
+                self.rollout = found
+                self.rollout_tail = RolloutTail(found)
+        if self.rollout_tail is not None:
+            for entry in self.rollout_tail.poll():
+                err_obj = entry.get("error")
+                msg = err_obj.get("message") if isinstance(err_obj, dict) else None
+                if not msg:
+                    continue
+                msg_s = str(msg)[:300]
+                rt = classify_runtime_error(msg_s)
+                self.rollout_errors.append({"kind": rt, "message": msg_s, "at": iso_now()})
+                if rt:
+                    self._note(rt, msg_s)
+                    events.append({"kind": rt, "message": msg_s, "source": "rollout"})
+            if self.rollout_tail.model:
+                self.model = self.rollout_tail.model
+        for line in self.stderr_tail.poll():
+            rt = classify_runtime_error(line)
+            if not rt:
+                continue
+            self._note(rt, line[:300])
+            events.append({"kind": rt, "message": line[:300], "source": "stderr"})
+        return events
+
+    def mtime(self) -> float:
+        return rollout_mtime(self.rollout) if self.rollout else 0.0
 
     def summary(self) -> dict:
-        return {"bytes": self.bytes, "errorsByType": dict(self.errors_by_type), "lastError": self.last_error}
+        return self.rollout_tail.summary() if self.rollout_tail is not None else {"path": None, "bytes": 0, "lines": 0}
+
+    def stderr_summary(self) -> dict:
+        return self.stderr_tail.summary()
+
+
+def make_monitor(*, repo, marker, sid, out_log, err_log, started, cli=None, state=None, session=None):
+    session = session or {}
+    rollout = session.get("rolloutPath") if sid else None
+    return ZcodeMonitor(marker=marker, rollout=rollout, started=started, err_log=err_log)
+
+
+def post_round_clean(cli: str, args, pf_info: dict) -> None:
+    provider = provider_config_for(cli)
+    extra = [os.path.dirname(provider)] if provider else []
+    pf_info["postClean"] = clean_stale_zcode_locks(
+        extra,
+        min_age_sec=0.0,
+        allow_desktop=bool(getattr(args, "allow_desktop_clean", False)),
+        desktop_min_age_sec=float(getattr(args, "desktop_lock_min_age_sec", 15.0) or 0.0),
+    )
+
+
+def doctor_details(repo: str, cli: str, args, out: dict) -> bool:
+    """Fill zcode-specific doctor fields; returns out["ok"]."""
+    out.setdefault("warnings", [])
+    out["providerConfig"] = provider_config_for(cli)
+    if not out["providerConfig"]:
+        out["warnings"].append("未找到 zcode-builtin.json：独立安装的 CLI 通常自带配置可忽略；应用内置 CLI 必需")
+    # 仅脚本型 CLI（.cjs/.js/.mjs）需要 node；原生/包装二进制不要求
+    need_node = cli.endswith((".cjs", ".js", ".mjs"))
+    node = shutil.which("node") if need_node else None
+    out["nodePath"] = node
+    if need_node and not node:
+        out["reason"] = "node 不在 PATH：zcode.cjs 需要 node 才能运行（先安装 Node.js）"
+        return False
+    ver = cli_version(cli)
+    out["cliVersion"] = ver
+    if not ver:
+        out["reason"] = "`zcode --version` 运行失败：CLI（或 node）环境异常"
+        return False
+    out["dbPath"] = zcode_db_path()
+    out["dbExists"] = os.path.isfile(out["dbPath"])
+    try:
+        cli_process_lines()
+        out["processScanOk"] = True
+    except LoopError as exc:
+        out["processScanOk"] = False
+        out["warnings"].append(
+            f"{exc}；--session new 首轮不受影响，attach/resume 轮回退为 rollout 活跃度判断"
+            f"（{int(BUSY_ROLLOUT_RECENT_SEC)}s 内有写入视为在飞），recover 在 rollout 静默时按中断处理"
+        )
+    if not out["dbExists"]:
+        out["warnings"].append("ZCode DB 不存在：attach 模式、manual 模式与 recover 不可用（--session new 不受影响）")
+    extra_dirs = [os.path.dirname(out["providerConfig"])] if out["providerConfig"] else []
+    desktop = desktop_zcode_processes()
+    out["desktopRunning"] = desktop
+    out["pgrepOk"] = bool(desktop.get("ok"))
+    out["cleanedLocks"] = []
+    if getattr(args, "fix", False):
+        cleaned = clean_stale_zcode_locks(
+            extra_dirs,
+            min_age_sec=float(getattr(args, "lock_min_age_sec", 1.0) or 0.0),
+            allow_desktop=bool(getattr(args, "allow_desktop_clean", False)),
+            desktop_min_age_sec=float(getattr(args, "desktop_lock_min_age_sec", 15.0) or 0.0),
+        )
+        out["autoClean"] = cleaned
+        out["cleanedLocks"] = cleaned.get("cleaned") or []
+        if out["cleanedLocks"]:
+            out["warnings"].append(f"已自动清理 {len(out['cleanedLocks'])} 个残留空锁目录")
+    locks = scan_zcode_locks(extra_dirs)
+    out["staleLocks"] = locks
+    blocking = [l for l in locks if l.get("blocking")]
+    out["locksBlocking"] = bool(blocking)
+    if blocking:
+        shown = "；".join(l["path"] for l in blocking[:3])
+        out["warnings"].append(
+            f"发现 {len(blocking)} 个阻断性残留锁（空目录，CLI 启动会卡 Timed out ... lock）：{shown}；"
+            "退出 ZCode 桌面端后执行清理"
+        )
+        for l in blocking[:5]:
+            out["warnings"].append(f"`rmdir '{l['path']}'`（空锁目录；退出 ZCode 桌面端后执行）")
+        if not getattr(args, "fix", False):
+            out["warnings"].append(
+                "可运行 `driver.py doctor --fix` 受控自动清理（需桌面端未运行且无存活 zcode 进程）"
+            )
+    live = [l for l in locks if l.get("live")]
+    if live:
+        out["warnings"].append(
+            f"发现 {len(live)} 个活跃锁（非空目录=其他进程持有，只报告不处理）："
+            + "；".join(l["path"] for l in live[:3])
+        )
+    if desktop.get("running"):
+        out["warnings"].append(
+            f"ZCode 桌面端正在运行（pid: {', '.join(map(str, desktop.get('pids') or []))}）；"
+            "与 CLI 回合并发可能抢 ~/.zcode 锁，运行回合期间建议退出桌面端"
+        )
+    gl = global_lock_info()
+    out["globalLock"] = gl
+    if gl.get("held"):
+        out["warnings"].append(
+            f"另一个项目的 ZCode 回合正在运行（全局锁持有者：{gl.get('holder')}）；"
+            "ZCode CLI 的 ~/.zcode 锁全局串行，多项目并行请给 run-round 加 --wait-lock-sec 排队"
+        )
+    out["ok"] = True
+    return True
+

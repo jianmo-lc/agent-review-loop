@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
-"""State manager for the zcode-review-loop skill.
+"""State manager for the agent-review-loop skill.
 
-All state lives in <repo>/.zcode-review-loop/state.json (excluded from git via .git/info/exclude).
+All state lives in <repo>/.review-loop/state.json (or legacy <repo>/.zcode-review-loop/state.json when it already exists),
+excluded from git via .git/info/exclude. Executor selection is persisted in state.executor (zcode default).
 """
 from __future__ import annotations
 
@@ -15,44 +16,50 @@ import time
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
-from zcode_common import (  # noqa: E402
+from common import (  # noqa: E402
     DEFAULT_LIMITS,
     DEFAULT_MAX_ROUNDS,
+    EXECUTOR_LABELS,
     FAILURE_COOLDOWN_RESULTS,
+    LEGACY_STATE_DIR_NAME,
     LoopError,
     STATE_DIR_NAME,
     active_failure_cooldown,
-    default_model_selection,
+    diff_snapshots,
     ensure_git_exclude,
     ensure_state_dirs,
     failure_cooldown_sec,
     format_model_info,
     git,
     git_head,
+    git_tracked_files,
     is_git_repo,
     iso_now,
-    list_sessions,
     load_state,
     model_matches,
     new_loop_id,
     new_marker,
     now_ms,
     parse_model_spec,
-    pid_alive,
     pgid_alive,
-    presence_pids,
+    pid_alive,
     read_pid_file,
-    resolve_cli_path,
-    rollout_path_for,
     runtime_residue,
     save_state,
     scope_files,
-    session_info,
-    session_model,
     snapshot_workspace,
     state_dir,
+    state_dir_name,
     state_path,
+    update_pid_file,
 )
+
+EXECUTORS = ("zcode", "codex", "claude", "agy", "mcode")
+
+
+def _adapter(executor: str):
+    from adapters import get_adapter
+    return get_adapter(executor)
 
 
 def _resolve_repo(repo: str) -> str:
@@ -72,9 +79,10 @@ def _session_workspace_matches(info: dict, repo: str) -> bool:
 
 
 def _resolve_session(repo: str, session_arg: str) -> tuple[dict, str | None]:
+    from adapters import zcode as zc
     warning = None
     if not session_arg or session_arg == "auto":
-        sessions = list_sessions(repo)
+        sessions = zc.list_sessions(repo)
         if not sessions:
             raise LoopError(f"ZCode 中没有工作区为 {repo} 的会话；请先在 ZCode 中打开该目录并创建/打开任务")
         if len(sessions) > 1:
@@ -84,9 +92,9 @@ def _resolve_session(repo: str, session_arg: str) -> tuple[dict, str | None]:
                 + "\n".join(lines)
             )
         chosen = sessions[0]
-        info = session_info(chosen["id"])
+        info = zc.session_info(chosen["id"])
     else:
-        info = session_info(session_arg)
+        info = zc.session_info(session_arg)
     if not _session_workspace_matches(info, repo):
         raise LoopError(
             f"会话 {info['id']} 的工作区与仓库不匹配：session={info.get('directory') or info.get('path') or info.get('owner_project_path')}, repo={repo}"
@@ -102,8 +110,19 @@ def cmd_init(args: argparse.Namespace) -> dict:
             f"已有循环状态（loopId={old.get('loopId')}, phase={old.get('phase')}）；"
             "先 reset --archive 归档，或显式 init --force"
         )
+    executor = getattr(args, "executor", None) or "zcode"
+    if executor not in EXECUTORS:
+        raise LoopError(f"不支持的执行器：{executor}（可选：{', '.join(EXECUTORS)}）")
+    adapter = _adapter(executor)
     session_arg = args.session or "new"
-    if args.model and session_arg == "new":
+    if executor != "zcode":
+        if session_arg != "new":
+            raise LoopError(
+                f"{EXECUTOR_LABELS.get(executor, executor)} 执行器不支持 attach 已有会话（--session {session_arg}）；请用 --session new"
+            )
+        if args.mode == "manual":
+            raise LoopError("manual 模式仅 ZCode 支持；其他执行器请用 --mode auto")
+    if executor == "zcode" and args.model and session_arg == "new":
         raise LoopError("当前 ZCode CLI 不支持 --model；请在桌面端建会话后 --session sess_xxx attach")
     if args.model:
         parse_model_spec(args.model)  # 格式不对（缺 provider/ 等）直接拒绝，不等第一轮跑完才暴露
@@ -123,19 +142,20 @@ def cmd_init(args: argparse.Namespace) -> dict:
             "rolloutPath": None,
             "ownedByLoop": True,
             "model": None,
-            "modelExpected": None,
-            "requireModel": False,
+            "modelExpected": args.model if executor != "zcode" else None,
+            "requireModel": bool(args.require_model),
         }
         warning = None
     else:
+        from adapters import zcode as zc
         info, warning = _resolve_session(repo, session_arg)
         session_state = {
             "id": info["id"],
             "title": info.get("title") or "",
             "directory": info.get("directory") or info.get("path") or repo,
-            "rolloutPath": info.get("rolloutPath") or rollout_path_for(info["id"]),
+            "rolloutPath": info.get("rolloutPath") or zc.rollout_path_for(info["id"]),
             "ownedByLoop": False,
-            "model": session_model(info["id"]),
+            "model": zc.session_model(info["id"]),
             "modelExpected": args.model,
             "requireModel": bool(args.require_model),
         }
@@ -145,12 +165,18 @@ def cmd_init(args: argparse.Namespace) -> dict:
                 f"会话 {info['id']} 实际模型 {session_state['model']} 与 --model {args.model} 期望不符；"
                 "请确认桌面端会话模型后重试"
             )
-    cli_path = resolve_cli_path() if args.mode == "auto" else None
+    if executor == "zcode":
+        from adapters import zcode as zc
+        cli_path = zc.resolve_cli_path() if args.mode == "auto" else None
+    else:
+        cli_path = adapter.resolve_binary()
     ensure_state_dirs(repo)
     ensure_git_exclude(repo)
     if not args.max_rounds or args.max_rounds < 1:
         raise LoopError("--max-rounds 必须 >= 1")
 
+    sd_name = state_dir_name(repo)
+    label = EXECUTOR_LABELS.get(executor, executor)
     base_mode = "current" if args.include_current else "future"
     excludes = list(args.exclude or [])
     snapshot = snapshot_workspace(repo, excludes)
@@ -160,19 +186,21 @@ def cmd_init(args: argparse.Namespace) -> dict:
     if snapshot:
         preview = ", ".join(sorted(snapshot)[:10])
         warnings.append(f"基线不干净：{len(snapshot)} 个未提交改动（前 10：{preview}）")
-    tracked = git(repo, "ls-files", "--", STATE_DIR_NAME, check=False)
+    tracked = git(repo, "ls-files", "--", sd_name, check=False)
     if tracked.returncode == 0 and tracked.stdout.strip():
-        warnings.append("状态目录被 git 跟踪（.zcode-review-loop/ 下有已跟踪文件）；建议 git rm --cached 后依赖 .git/info/exclude")
+        warnings.append(f"状态目录被 git 跟踪（{sd_name}/ 下有已跟踪文件）；建议 git rm --cached 后依赖 .git/info/exclude")
     state = {
         "version": 2,
         "loopId": new_loop_id(),
         "repo": repo,
         "createdAt": iso_now(),
         "updatedAt": iso_now(),
+        "executor": executor,
         "session": session_state,
         "mode": args.mode,
         "transport": "cli" if args.mode == "auto" else "manual",
         "cliPath": cli_path,
+        "modelSelection": args.model,
         "maxRounds": int(args.max_rounds),
         "limits": dict(DEFAULT_LIMITS),
         "verifyCommands": list(args.verify or []),
@@ -191,7 +219,7 @@ def cmd_init(args: argparse.Namespace) -> dict:
         "pauseReason": None,
         "lastZcodeSummaryHint": None,
         "initialTaskFile": None,
-        "nextAction": "准备初始任务（如需 zcode 实现）或运行 ponytail-review 做第 1 轮审核，然后 record-review",
+        "nextAction": f"准备初始任务（如需 {label} 实现）或运行 ponytail-review 做第 1 轮审核，然后 record-review",
     }
     if args.baseline_verify:
         if not state["verifyCommands"]:
@@ -202,21 +230,24 @@ def cmd_init(args: argparse.Namespace) -> dict:
         src = os.path.abspath(args.task_file)
         if not os.path.isfile(src):
             raise LoopError(f"任务文件不存在：{src}")
-        dst_rel = os.path.join(STATE_DIR_NAME, "prompts", "initial-task.md")
+        dst_rel = os.path.join(sd_name, "prompts", "initial-task.md")
         dst = os.path.join(repo, dst_rel)
         shutil.copyfile(src, dst)
         state["initialTaskFile"] = dst_rel
-        state["nextAction"] = "运行 loop_state.py prepare-send --kind initial 并发送给 ZCode"
+        state["nextAction"] = f"运行 loop_state.py prepare-send --kind initial 并发送给 {label}"
 
     save_state(repo, state)
     return {
         "ok": True,
         "repo": repo,
         "loopId": state["loopId"],
+        "executor": executor,
+        "executorLabel": label,
         "session": state["session"],
         "mode": state["mode"],
         "transport": state["transport"],
         "cliPath": state["cliPath"],
+        "stateDir": state_dir(repo),
         "maxRounds": state["maxRounds"],
         "baselineMode": base_mode,
         "baselineDirtyCount": len(snapshot),
@@ -228,14 +259,21 @@ def cmd_init(args: argparse.Namespace) -> dict:
 
 
 def predicted_model_info(state: dict) -> dict:
-    """派发时预计执行的模型：attach 用会话实际模型，new 用 provider_config 默认选择。"""
+    """派发时预计执行的模型：已有实际模型用 session.model；否则用 init --model 声明值；zcode 回退默认选择。"""
     sess = state.get("session") or {}
+    executor = state.get("executor") or "zcode"
     raw = sess.get("model")
-    source = "session" if raw else None
+    source = "actual" if raw else None
+    verified = True if raw else None
     if not raw:
-        raw = default_model_selection()
-        source = "provider_config.defaultModelSelection" if raw else None
-    info = format_model_info(raw)
+        raw = state.get("modelSelection")
+        if raw:
+            source, verified = "declared", False
+    if not raw and executor == "zcode":
+        from adapters import zcode as zc
+        raw = zc.default_model_selection()
+        source, verified = "provider_config.defaultModelSelection", False
+    info = format_model_info(raw, executor=executor, source=source, verified=verified)
     info["source"] = source
     return info
 
@@ -274,7 +312,7 @@ def summarize_state(state: dict) -> dict:
         }
     repo = state.get("repo") or "."
     runtime = None
-    if state.get("phase") in ("zcode_working", "send_prepared") and pending:
+    if state.get("phase") in ("working", "zcode_working", "send_prepared") and pending:
         logs_dir = os.path.join(state_dir(repo), "logs")
         best = None
         if os.path.isdir(logs_dir):
@@ -298,16 +336,30 @@ def summarize_state(state: dict) -> dict:
     except Exception:
         residue = {"runPid": None, "runPidAlive": False, "presencePidsAlive": []}
     actual_model_raw = (state.get("session") or {}).get("model") or (runtime or {}).get("model")
+    executor = state.get("executor") or "zcode"
+    try:
+        capabilities = _adapter(executor).CAPABILITIES
+    except Exception:
+        capabilities = None
     return {
         "ok": True,
         "repo": state.get("repo"),
         "loopId": state.get("loopId"),
+        "executor": executor,
+        "executorLabel": EXECUTOR_LABELS.get(executor, executor),
+        "stateDir": state_dir(state.get("repo") or "."),
+        "capabilities": capabilities,
         "phase": state.get("phase"),
         "round": state.get("round"),
         "maxRounds": state.get("maxRounds"),
         "mode": state.get("mode"),
         "session": state.get("session"),
-        "modelInfo": format_model_info(actual_model_raw),
+        "modelInfo": format_model_info(
+            actual_model_raw,
+            executor=executor,
+            source=("actual" if actual_model_raw else None),
+            verified=(True if actual_model_raw else None),
+        ),
         "verifyCommands": state.get("verifyCommands"),
         "baseline": {
             "mode": (state.get("baseline") or {}).get("mode"),
@@ -524,14 +576,14 @@ def cmd_record_review(args: argparse.Namespace) -> dict:
     if passed:
         state["phase"] = "passed"
         state["pauseReason"] = None
-        state["nextAction"] = "审核通过：向用户汇报最终结果并停止循环，不要再给 ZCode 派工"
+        state["nextAction"] = "审核通过：向用户汇报最终结果并停止循环，不要再给执行器派工"
     else:
         state["phase"] = "review_ready"
         state["pauseReason"] = None
         state["pendingSend"] = None
         state["nextAction"] = (
             f"运行 loop_state.py prepare-send --kind review --round {round_no}，"
-            "然后在后台运行 zcode_cli.py run-round"
+            "然后在后台运行 driver.py run-round"
         )
     save_state(repo, state)
     return {
@@ -550,19 +602,24 @@ def _verify_text(state: dict) -> str:
     return " / ".join(f"`{c}`" for c in cmds)
 
 
-WORKER_ROLE_BLOCK = (
-    "【实现方角色声明】你是本次代码任务的实现方（implementer），不是审核者；计划和审核由外部 WorkBuddy 会话负责。\n"
-    "- 禁止调用 Skill 工具加载任何 skill（尤其 zcode-review-loop / ponytail-review），也不要读取它们的 SKILL.md 或 references。\n"
-    "- 禁止读取、修改、删除 `.zcode-review-loop/` 下除本指令指向的任务/审核文件以外的任何内容；"
-    "禁止运行 loop_state.py / zcode_cli.py / zcode_session.py（loop 状态只能由外部会话改）。\n"
-    "- 只修改业务代码完成本指令；不要 git commit / stash / reset；完成后只回复修改摘要与验证结果。\n"
-)
+def _worker_role_block(repo: str) -> str:
+    sd = state_dir_name(repo)
+    return (
+        "【实现方角色声明】你是本次代码任务的实现方（implementer），不是审核者；计划和审核由外部 WorkBuddy 会话负责。\n"
+        "- 禁止调用 Skill 工具加载任何 skill（尤其 agent-review-loop / zcode-review-loop / ponytail-review），也不要读取它们的 SKILL.md 或 references。\n"
+        f"- 禁止读取、修改、删除 `{sd}/` 下除本指令指向的任务/审核文件以外的任何内容；"
+        "禁止运行 loop_state.py / driver.py / zcode_session.py（loop 状态只能由外部会话改）。\n"
+        "- 只修改业务代码完成本指令；不要 git commit / stash / reset；完成后只回复修改摘要与验证结果。\n"
+    )
+
+
+WORKER_ROLE_BLOCK = _worker_role_block(".")
 
 
 def _send_next_action(state: dict) -> str:
     if state.get("mode") == "manual":
-        return "运行 zcode_cli.py manual-copy 复制指令；用户手动粘贴发送并确认送达后 mark-sent --via manual + mark-delivered，再后台运行 zcode_cli.py wait-round"
-    return "在后台运行 zcode_cli.py run-round --repo <repo>（阻塞至本轮结束），完成后读其输出"
+        return "运行 driver.py manual-copy 复制指令；用户手动粘贴发送并确认送达后 mark-sent --via manual + mark-delivered，再后台运行 driver.py wait-round"
+    return "在后台运行 driver.py run-round --repo <repo>（阻塞至本轮结束），完成后读其输出"
 
 
 def cmd_prepare_send(args: argparse.Namespace) -> dict:
@@ -591,15 +648,16 @@ def cmd_prepare_send(args: argparse.Namespace) -> dict:
         if not os.path.isfile(abs_review):
             raise LoopError(f"审核报告不存在：{abs_review}")
         marker = new_marker(state["loopId"], "review", round_no)
+        sd_name = state_dir_name(repo)
         text = (
             f"{marker}\n"
-            f"{WORKER_ROLE_BLOCK}"
+            f"{_worker_role_block(repo)}"
             f"请阅读 {abs_review}（第 {round_no} 轮代码审核结果）。"
             f"请逐项修复其中的 Must fix 和 Should fix（Nice to have 自行取舍）；"
             f"完成后运行 {_verify_text(state)} 并回复修改摘要，不要自行 commit。"
         )
         short = marker.rsplit(":", 1)[-1].rstrip("]")
-        file_rel = os.path.join(STATE_DIR_NAME, "prompts", f"review-r{round_no}-{short}.txt")
+        file_rel = os.path.join(sd_name, "prompts", f"review-r{round_no}-{short}.txt")
         file_abs = os.path.join(repo, file_rel)
         os.makedirs(os.path.dirname(file_abs), exist_ok=True)
         with open(file_abs, "w", encoding="utf-8") as f:
@@ -629,14 +687,15 @@ def cmd_prepare_send(args: argparse.Namespace) -> dict:
         if not os.path.isfile(abs_task):
             raise LoopError(f"初始任务文件不存在：{abs_task}")
         marker = new_marker(state["loopId"], "init", 0)
+        sd_name = state_dir_name(repo)
         text = (
             f"{marker}\n"
-            f"{WORKER_ROLE_BLOCK}"
+            f"{_worker_role_block(repo)}"
             f"请阅读 {abs_task} 中的任务要求并完整实现：逐项落地，不要自行 commit；"
             f"完成后运行 {_verify_text(state)} 并回复修改摘要。"
         )
         short = marker.rsplit(":", 1)[-1].rstrip("]")
-        file_rel = os.path.join(STATE_DIR_NAME, "prompts", f"initial-{short}.txt")
+        file_rel = os.path.join(sd_name, "prompts", f"initial-{short}.txt")
         file_abs = os.path.join(repo, file_rel)
         os.makedirs(os.path.dirname(file_abs), exist_ok=True)
         with open(file_abs, "w", encoding="utf-8") as f:
@@ -706,11 +765,11 @@ def mark_sent(repo: str, state: dict, marker: str, via: str, sent_at_ms: int | N
     sent_at = int(sent_at_ms or pending.get("sentAtMs") or now_ms())
     pending["sentAtMs"] = sent_at
     pending["sentVia"] = via
-    state["phase"] = "zcode_working"
+    state["phase"] = "working"
     state["pauseReason"] = None
     state["updatedAt"] = iso_now()
     if via == "manual":
-        state["nextAction"] = "后台运行 zcode_cli.py wait-round --repo <repo> 等 done/stalled/timeout"
+        state["nextAction"] = "后台运行 driver.py wait-round --repo <repo> 等 done/stalled/timeout"
     else:
         state["nextAction"] = "run-round 后台任务结束时本轮即结束；完成后运行 loop_state.py status"
     _touch_target_entry(state, pending)
@@ -768,12 +827,12 @@ def cmd_resume(args: argparse.Namespace) -> dict:
             if last_round is None or int(r.get("round", 0)) > int(last_round.get("round", 0)):
                 last_round = r
         if pending and pending.get("sentAtMs") and not pending.get("completedAtMs"):
-            state["phase"] = "zcode_working"
-            state["nextAction"] = "先运行 zcode_cli.py recover --repo <repo> 判定上一轮结果，不要重发"
+            state["phase"] = "working"
+            state["nextAction"] = "先运行 driver.py recover --repo <repo> 判定上一轮结果，不要重发"
         elif pending and not pending.get("sentAtMs"):
             state["phase"] = "send_prepared"
             state["nextAction"] = (
-                "待发指令已就绪：在后台运行 zcode_cli.py run-round --repo <repo>（manual 模式走 manual-copy）"
+                "待发指令已就绪：在后台运行 driver.py run-round --repo <repo>（manual 模式走 manual-copy）"
             )
         elif last_round and last_round.get("verdict") == "request_changes":
             if pending and pending.get("completedAtMs"):
@@ -797,10 +856,10 @@ def cmd_resume(args: argparse.Namespace) -> dict:
         and not any(r.get("sentAtMs") for r in state.get("rounds") or [])
     ):
         if pending.get("result") == "session_unknown":
-            state["nextAction"] = "已确认未建会话：重新 prepare-send --kind initial 后在后台运行 zcode_cli.py run-round 重试首轮"
+            state["nextAction"] = "已确认未建会话：重新 prepare-send --kind initial 后在后台运行 driver.py run-round 重试首轮"
         else:
             state["nextAction"] = (
-                "先运行 zcode_cli.py recover --repo <repo> 反查上一次首轮的会话（不要先重新 prepare-send）；"
+                "先运行 driver.py recover --repo <repo> 反查上一次首轮的会话（不要先重新 prepare-send）；"
                 "确认未建会话后再重试"
             )
     fc = active_failure_cooldown(state)
@@ -816,18 +875,18 @@ def cmd_resume(args: argparse.Namespace) -> dict:
 
 
 PAUSE_NEXT_ACTIONS = {
-    "cli_not_found": "未找到 ZCode CLI：运行 zcode_cli.py doctor 排查（ZCODE_CLI_PATH / PATH / 桌面应用）；不要重发",
-    "login_required": "ZCode 未登录或鉴权失败：请用户在终端运行 `zcode login` 或在桌面应用登录后 resume；不要自动重发",
-    "cli_failed": "CLI 非正常退出：查看 runLogFile 与 stderr；不要自动重发，向用户汇报后等待指示",
-    "bad_json": "CLI 输出无法解析：查看 run 日志；不要自动重发，向用户汇报后等待指示",
-    "session_mismatch": "CLI 返回的 sessionId 与 state 不一致：绝不换会话重试；向用户说明并等待决定",
-    "no_session_id": "首轮未拿到 sessionId：运行 zcode_cli.py recover 反查 DB；不要重发",
+    "cli_not_found": "未找到执行器 CLI：运行 driver.py doctor 排查（CLI 路径 / PATH）；不要重发",
+    "login_required": "执行器未登录或鉴权失败：请用户按对应 CLI 登录后 resume；不要自动重发",
+    "cli_failed": "执行器 CLI 非正常退出：查看 runLogFile 与 stderr；不要自动重发，向用户汇报后等待指示",
+    "bad_json": "执行器输出无法解析：查看 run 日志；不要自动重发，向用户汇报后等待指示",
+    "session_mismatch": "执行器返回的 sessionId 与 state 不一致：绝不换会话重试；向用户说明并等待决定",
+    "no_session_id": "首轮未拿到 sessionId：运行 driver.py recover 反查（zcode 查 DB）；不要重发",
     "session_unknown": "recover 已确认 DB 中无本 marker 的会话（CLI 未建成会话）：可安全 resume 后重新 prepare-send 并重试首轮",
     "session_busy": "目标会话已有进行中的回合/进程：等待其结束后再恢复；不要并发发送",
     "head_changed": "检测到 HEAD 相对基线变化（ZCode 可能自行 commit）：只告警不回滚不 stash，向用户汇报等待决定",
     "timeout": "单轮超时（进程组已杀掉）：可能有半成品改动，见 status.changedFiles；loop 不会自动回滚；向用户汇报并等待决定是否继续或中止",
-    "stalled": "rollout 长时间无更新（进程组已杀掉）：可能有半成品改动，见 status.changedFiles；loop 不会自动回滚；向用户说明；确认后 resume，不要盲发",
-    "interrupted": "后台任务被打断：可能有半成品改动，见 status.changedFiles；loop 不会自动回滚；运行 zcode_cli.py recover --repo <repo> 判定结果；不要重发",
+    "stalled": "执行器长时间无输出/rollout 无更新（进程组已杀掉）：可能有半成品改动，见 status.changedFiles；loop 不会自动回滚；向用户说明；确认后 resume，不要盲发",
+    "interrupted": "后台任务被打断：可能有半成品改动，见 status.changedFiles；loop 不会自动回滚；运行 driver.py recover --repo <repo> 判定结果；不要重发",
     "lock_timeout": "ZCode CLI 启动被 ~/.zcode 文件锁超时卡住（常见于另一个 ZCode 回合/项目正在运行，或桌面端刷新残留锁）：先确认没有其它项目的 run-round 在跑（多项目并行给 run-round 加 --wait-lock-sec 排队），退出/重启 ZCode 桌面端后运行 doctor --fix 清理空锁，再 resume；不要自动重试",
     "quota_exceeded": "额度不足，进程组已终止；充值或换模型（桌面端切模型后 attach 新会话）；本会话可能有半成品（见 status.changedFiles）；处理后 resume；不要自动重试",
     "rate_limited": "接口持续限流，进程组已终止；稍后 resume 重试；不要自动重试",
@@ -947,6 +1006,145 @@ def apply_round_result(
     }
 
 
+def entry_brief(entry: dict | None) -> dict | None:
+    if not entry:
+        return None
+    text = entry.get("text") or ""
+    return {
+        "requestId": entry.get("requestId"),
+        "finishReason": entry.get("finishReason"),
+        "completedAt": entry.get("completedAt"),
+        "textHead": text[:240],
+        "textLength": len(text),
+    }
+
+
+def finish_round(
+    repo: str,
+    *,
+    result: str,
+    detail: str,
+    summary_text: str = "",
+    run_log_rel: str | None = None,
+    session_id_returned: str | None = None,
+    entry: dict | None = None,
+    diag: dict | None = None,
+    model_warning: str | None = None,
+    verify: dict | None = None,
+) -> dict:
+    """落盘结果日志/摘要并调用 apply_round_result（done → review_pending，其余 → paused）。"""
+    state = load_state(repo)
+    pending = state.get("pendingSend") or {}
+    kind = pending.get("kind")
+    round_no = int(pending.get("round") or 0)
+    executor = state.get("executor") or "zcode"
+    raw_model = (state.get("session") or {}).get("model") or (
+        (diag or {}).get("model") if isinstance(diag, dict) else None
+    )
+    model_info = format_model_info(
+        raw_model,
+        executor=executor,
+        source=("actual" if raw_model else None),
+        verified=(True if raw_model else None),
+    )
+    logs_dir = os.path.join(state_dir(repo), "logs")
+    os.makedirs(logs_dir, exist_ok=True)
+    stamped = time.strftime("%Y%m%d-%H%M%S")
+    result_log_abs = os.path.join(logs_dir, f"round-{kind}-r{round_no}-{stamped}.json")
+    changed_files = None
+    if pending.get("sentAtMs") and pending.get("preSendFiles") is not None:
+        excludes = list(state.get("excludePatterns") or [])
+        changed_files = diff_snapshots(pending["preSendFiles"], snapshot_workspace(repo, excludes))
+        if changed_files["added"]:
+            tracked = git_tracked_files(repo, changed_files["added"])
+            if tracked:
+                changed_files["modified"] = sorted(set(changed_files["modified"]) | tracked)
+                changed_files["added"] = sorted(p for p in changed_files["added"] if p not in tracked)
+    with open(result_log_abs, "w", encoding="utf-8") as f:
+        json.dump(
+            {
+                "result": result,
+                "detail": detail,
+                "kind": kind,
+                "round": round_no,
+                "executor": executor,
+                "marker": pending.get("marker"),
+                "finishedAt": iso_now(),
+                "entry": entry_brief(entry),
+                "model": raw_model,
+                "modelInfo": model_info,
+                "diag": diag,
+                "changedFiles": changed_files,
+            },
+            f,
+            ensure_ascii=False,
+            indent=2,
+        )
+        f.write("\n")
+    short = ((pending.get("marker") or "").rsplit(":", 1)[-1].rstrip("]")) or "x"
+    sidecar_abs = os.path.join(logs_dir, f"run-{kind}-r{round_no}-{short}.meta.json")
+    if os.path.isfile(sidecar_abs):
+        try:
+            with open(sidecar_abs, "r", encoding="utf-8") as f:
+                sd = json.load(f)
+            if isinstance(sd, dict):
+                sd["endedAt"] = sd.get("endedAt") or iso_now()
+                sd["result"] = result
+                tmp = sidecar_abs + ".tmp"
+                with open(tmp, "w", encoding="utf-8") as f:
+                    json.dump(sd, f, ensure_ascii=False, indent=2)
+                    f.write("\n")
+                os.replace(tmp, sidecar_abs)
+        except (OSError, ValueError):
+            pass
+    summary_rel = None
+    if result == "done" and summary_text:
+        summary_abs = os.path.join(logs_dir, f"{kind}-r{round_no}-{stamped}-{executor}-summary.txt")
+        with open(summary_abs, "w", encoding="utf-8") as f:
+            f.write(summary_text)
+        summary_rel = os.path.relpath(summary_abs, repo)
+    duration_ms = None
+    if pending.get("sentAtMs"):
+        duration_ms = now_ms() - int(pending["sentAtMs"])
+    updated = apply_round_result(
+        repo,
+        state,
+        result=result,
+        detail=detail,
+        summary_text=summary_text,
+        run_log_file=run_log_rel,
+        summary_file=summary_rel,
+        session_id_returned=session_id_returned,
+        duration_ms=duration_ms,
+        entry_brief=entry_brief(entry),
+        diag=diag,
+        changed_files=changed_files,
+        model_warning=model_warning,
+        model=raw_model,
+        verify=verify,
+    )
+    update_pid_file(repo, endedAt=iso_now(), endResult=result)
+    print(
+        time.strftime("%H:%M:%S"),
+        f"ROUND-FINISH result={result} detail={detail}",
+        flush=True,
+    )
+    return {
+        "ok": True,
+        "result": result,
+        "detail": detail,
+        "phase": updated.get("phase"),
+        "nextAction": updated.get("nextAction"),
+        "summaryFile": summary_rel,
+        "summaryHead": (summary_text or "")[:600],
+        "logFile": os.path.relpath(result_log_abs, repo),
+        "runLogFile": run_log_rel,
+        "modelInfo": model_info,
+        "diag": diag,
+        "changedFiles": changed_files,
+    }
+
+
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(description="zcode-review-loop state manager")
     sub = p.add_subparsers(dest="cmd", required=True)
@@ -954,18 +1152,24 @@ def build_parser() -> argparse.ArgumentParser:
     sp = sub.add_parser("init")
     sp.add_argument("--repo", required=True)
     sp.add_argument(
+        "--executor",
+        choices=list(EXECUTORS),
+        default="zcode",
+        help="执行器：zcode（默认）/ codex / claude / agy / mcode",
+    )
+    sp.add_argument(
         "--session",
         default="new",
-        help="new（默认：首轮由 CLI 新建会话并锁定；不支持 --model）/ "
-             "auto（自动选唯一同工作区会话）/ sess_xxx（attach 显式会话；可配 --model 校验实际模型）",
+        help="new（默认：首轮由 CLI 新建会话并锁定）/ "
+             "auto（仅 zcode：自动选唯一同工作区会话）/ sess_xxx（仅 zcode：attach 显式会话；可配 --model 校验实际模型）",
     )
-    sp.add_argument("--mode", choices=["auto", "manual"], default="auto", help="auto=内置 CLI；manual=人工粘贴降级（仅 attach）")
+    sp.add_argument("--mode", choices=["auto", "manual"], default="auto", help="auto=内置 CLI；manual=人工粘贴降级（仅 zcode + attach）")
     sp.add_argument("--max-rounds", type=int, default=DEFAULT_MAX_ROUNDS)
     sp.add_argument("--verify", action="append", default=[], help="验证命令，可重复")
     sp.add_argument("--exclude", action="append", default=[], help="从审核/监控范围排除的 glob/目录，可重复")
     sp.add_argument("--include-current", action="store_true", help="把启动时已有未提交改动也纳入审核交付范围（接管模式）")
     sp.add_argument("--task-file", default=None, help="初始实现任务/计划文件（复制到状态目录）")
-    sp.add_argument("--model", default=None, help="仅 attach 会话：期望模型 provider/model[$level]，与实际不符即拒绝；不做任何覆盖")
+    sp.add_argument("--model", default=None, help="模型选择/期望 provider/model[$level]：codex/claude/agy/mcode 会显式传给 CLI；zcode 仅 attach 时作期望校验")
     sp.add_argument("--require-model", action="store_true", help="运行回合实际模型与 --model 不符时暂停（默认仅 warning）")
     sp.add_argument("--baseline-verify", action="store_true", help="init 时对脏基线预跑一次 verify，结果写 baseline.verifyHealth")
     sp.add_argument("--force", action="store_true", help="已有循环状态时覆盖 state（不动 reviews/prompts/logs）")
@@ -1038,7 +1242,7 @@ def main(argv: list[str] | None = None) -> int:
     if os.environ.get("ZCODE_LOOP_ACTIVE") == "1":
         print(
             json.dumps(
-                {"ok": False, "error": "禁止被派工的 ZCode 进程调用 loop_state.py（ZCODE_LOOP_ACTIVE=1）；loop 状态只能由宿主会话修改"},
+                {"ok": False, "error": "禁止被派工的执行器进程调用 loop_state.py（ZCODE_LOOP_ACTIVE=1）；loop 状态只能由宿主会话修改"},
                 ensure_ascii=False,
                 indent=2,
             )

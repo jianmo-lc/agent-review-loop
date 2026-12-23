@@ -9,8 +9,7 @@ import sys
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
-from zcode_common import (  # noqa: E402
-    LoopError,
+from adapters.zcode import (  # noqa: E402
     list_sessions,
     marker_delivered,
     presence_pids,
@@ -18,6 +17,7 @@ from zcode_common import (  # noqa: E402
     session_info,
     wait_marker_delivered,
 )
+from common import LoopError  # noqa: E402
 
 
 def _iso_to_ms(text: str) -> int:
@@ -126,7 +126,7 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def main(argv: list[str] | None = None) -> int:
-    if os.environ.get("ZCODE_LOOP_ACTIVE") == "1":
+    if os.environ.get("ZCODE_LOOP_ACTIVE") == "1" or os.environ.get("REVIEW_LOOP_ACTIVE") == "1":
         print(
             json.dumps(
                 {"ok": False, "error": "禁止被派工的 ZCode 进程调用 zcode_session.py（ZCODE_LOOP_ACTIVE=1）"},
