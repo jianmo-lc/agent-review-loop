@@ -51,15 +51,15 @@ prompt = sys.stdin.read()
 cwd = os.getcwd()
 marker = prompt.splitlines()[0] if prompt else ""
 
-if os.environ.get("WORKBUDDY_FAKE_LOG"):
-    with open(os.environ["WORKBUDDY_FAKE_LOG"], "a", encoding="utf-8") as f:
+if os.environ.get("FAKE_CODEBUDDY_LOG"):
+    with open(os.environ["FAKE_CODEBUDDY_LOG"], "a", encoding="utf-8") as f:
         f.write(json.dumps({"sid": opts["resume"], "opts": opts, "marker": marker, "prompt": prompt, "cwd": cwd}, ensure_ascii=False) + "\n")
 
-mode = os.environ.get("WORKBUDDY_FAKE_MODE", "ok")
-new_sid = os.environ.get("WORKBUDDY_FAKE_NEW_SESSION_ID") or "11111111-2222-4333-8444-555555555555"
+mode = os.environ.get("FAKE_CODEBUDDY_MODE", "ok")
+new_sid = os.environ.get("FAKE_CODEBUDDY_NEW_SESSION_ID") or "11111111-2222-4333-8444-555555555555"
 final_sid = opts["resume"] or new_sid
-model = os.environ.get("WORKBUDDY_FAKE_ACTUAL_MODEL") or opts["model"] or "deepseek-v4.1-flash"
-effort = os.environ.get("WORKBUDDY_FAKE_ACTUAL_EFFORT") or opts["effort"] or "low"
+model = os.environ.get("FAKE_CODEBUDDY_ACTUAL_MODEL") or opts["model"] or "deepseek-v4.1-flash"
+effort = os.environ.get("FAKE_CODEBUDDY_ACTUAL_EFFORT") or opts["effort"] or "low"
 
 def transcript_path(session_id):
     home = os.environ.get("CODEBUDDY_CONFIG_DIR") or os.path.expanduser("~/.codebuddy")
@@ -111,6 +111,15 @@ if mode == "bad_json":
 if mode == "is_error":
     finish(final_sid, "Authentication required. Please use /login command to sign in to your account", is_error=True)
 
+if mode == "json_array":
+    print(json.dumps([{
+        "type": "result", "subtype": "success", "is_error": False,
+        "result": "array wrapped reply", "session_id": final_sid,
+        "modelUsage": {model: {"inputTokens": 10, "outputTokens": 2}},
+        "__timestamp": 1,
+    }], ensure_ascii=False))
+    sys.exit(0)
+
 if mode == "mismatch":
     finish("99999999-8888-4777-8666-555555555555")
 
@@ -146,7 +155,7 @@ if mode == "write_files":
         f.write("\n// touched by fake workbuddy\n")
 
 if mode == "sleep_then_ok":
-    time.sleep(float(os.environ.get("WORKBUDDY_FAKE_SLEEP_SEC", "2")))
+    time.sleep(float(os.environ.get("FAKE_CODEBUDDY_SLEEP_SEC", "2")))
 
 if "probe.txt" in prompt:
     with open(os.path.join(cwd, "probe.txt"), "w") as f:
@@ -172,17 +181,20 @@ def run_checks(check, root):
     set_env(
         WORKBUDDY_CLI_PATH=fake_cli,
         CODEBUDDY_CONFIG_DIR=cb_home,
-        WORKBUDDY_FAKE_LOG=log_path,
-        WORKBUDDY_FAKE_MODE="ok",
+        FAKE_CODEBUDDY_LOG=log_path,
+        FAKE_CODEBUDDY_MODE="ok",
     )
     del_env(
         "CODEBUDDY_CLI_PATH",
         "CODEBUDDY_AUTH_TOKEN",
         "CODEBUDDY_API_KEY",
-        "WORKBUDDY_FAKE_NEW_SESSION_ID",
-        "WORKBUDDY_FAKE_SLEEP_SEC",
-        "WORKBUDDY_FAKE_ACTUAL_MODEL",
-        "WORKBUDDY_FAKE_ACTUAL_EFFORT",
+        "CODEBUDDY_BASE_URL",
+        "WORKBUDDY_BASE_URL",
+        "CODEBUDDY_AUTH_DIR",
+        "FAKE_CODEBUDDY_NEW_SESSION_ID",
+        "FAKE_CODEBUDDY_SLEEP_SEC",
+        "FAKE_CODEBUDDY_ACTUAL_MODEL",
+        "FAKE_CODEBUDDY_ACTUAL_EFFORT",
     )
     harness.TASK = os.path.join(root, "plan.md")
     with open(harness.TASK, "w", encoding="utf-8") as f:
@@ -205,6 +217,61 @@ def run_checks(check, root):
         and doc["authConfigured"] is True
         and doc["capabilities"]["manual"] is False
         and doc["capabilities"]["globalLock"] is False,
+    )
+
+    # ---- env hygiene / session-domain base URL / real-output parsing ----
+    auth_dir = os.path.join(root, "auth-info")
+    os.makedirs(auth_dir, exist_ok=True)
+    with open(os.path.join(auth_dir, "Tencent-Cloud.coding-copilot.info"), "w", encoding="utf-8") as f:
+        json.dump({"auth": {"domain": "www.codebuddy.cn", "accessToken": "tok", "expiresAt": 1}}, f)
+    set_env(
+        CODEBUDDY_HOST="workbuddy-desktop",
+        WORKBUDDY_CONFIG_DIR="/tmp/should-be-stripped",
+        CODEBUDDY_CUSTOM_HEADERS="X-Client-Product: workbuddy-ai",
+        CODEBUDDY_AUTH_DIR=auth_dir,
+    )
+    env_wb = wb.build_env(fake_cli)
+    check(
+        "workbuddy build_env strips desktop-injected env and derives CODEBUDDY_BASE_URL from session domain",
+        "CODEBUDDY_HOST" not in env_wb
+        and "WORKBUDDY_CONFIG_DIR" not in env_wb
+        and "CODEBUDDY_CUSTOM_HEADERS" not in env_wb
+        and env_wb.get("CODEBUDDY_CONFIG_DIR") == cb_home
+        and env_wb.get("CODEBUDDY_BASE_URL") == "https://www.codebuddy.cn/v2",
+    )
+    set_env(CODEBUDDY_BASE_URL="https://copilot.tencent.com")
+    env_wb2 = wb.build_env(fake_cli)
+    check(
+        "workbuddy build_env respects explicit CODEBUDDY_BASE_URL",
+        env_wb2.get("CODEBUDDY_BASE_URL") == "https://copilot.tencent.com",
+    )
+    del_env("CODEBUDDY_BASE_URL", "CODEBUDDY_HOST", "WORKBUDDY_CONFIG_DIR", "CODEBUDDY_CUSTOM_HEADERS", "CODEBUDDY_AUTH_DIR")
+
+    parsed_arr = wb.parse_output(
+        out_text='[{"type":"result","is_error":false,"result":"array wrapped reply",'
+                 '"session_id":"11111111-2222-4333-8444-555555555555",'
+                 '"modelUsage":{"hy4.1-flash":{"inputTokens":1}},"__timestamp":1}]',
+        err_text="", returncode=0,
+    )
+    check(
+        "workbuddy parse_output accepts JSON array wrapping the result object",
+        parsed_arr["ok"] is True
+        and parsed_arr["response"] == "array wrapped reply"
+        and parsed_arr["session_id"] == "11111111-2222-4333-8444-555555555555"
+        and parsed_arr["model"] == "hy4.1-flash",
+    )
+    pd_proj = os.path.join(cb_home, "projects", "-tmp-pd")
+    os.makedirs(pd_proj, exist_ok=True)
+    sid_pd = "55555555-2222-4333-8444-555555555555"
+    with open(os.path.join(pd_proj, sid_pd + ".jsonl"), "w", encoding="utf-8") as f:
+        f.write(json.dumps({
+            "type": "message", "role": "assistant", "sessionId": sid_pd, "status": "completed",
+            "providerData": {"model": "hy4.1-flash-free", "requestModelId": "hy4.1-flash"},
+            "content": [{"type": "output_text", "text": "done"}],
+        }, ensure_ascii=False) + "\n")
+    check(
+        "workbuddy session_model reads providerData.model from real transcript",
+        wb.session_model(sid_pd) == "workbuddy/hy4.1-flash-free",
     )
 
     repo = make_repo(os.path.join(root, "repo-workbuddy"))
@@ -241,7 +308,7 @@ def run_checks(check, root):
     )
 
     # ---- first round happy path ----
-    set_env(WORKBUDDY_FAKE_NEW_SESSION_ID="11111111-2222-4333-8444-555555555555")
+    set_env(FAKE_CODEBUDDY_NEW_SESSION_ID="11111111-2222-4333-8444-555555555555")
     r = driver.cmd_run_round(ns(repo=repo))
     inv = invocations()
     check(
@@ -286,7 +353,7 @@ def run_checks(check, root):
         f.write("# Round 1\n")
     loop_state.cmd_record_review(ns(repo=repo, round=1, must=1, should=0, nice=0, review_file=".review-loop/reviews/round-1.md"))
     ps2 = loop_state.cmd_prepare_send(ns(repo=repo, kind="review", round=1))
-    set_env(WORKBUDDY_FAKE_MODE="write_files")
+    set_env(FAKE_CODEBUDDY_MODE="write_files")
     r2 = driver.cmd_run_round(ns(repo=repo))
     inv = invocations()
     check(
@@ -305,7 +372,7 @@ def run_checks(check, root):
         loop_state.cmd_prepare_send(ns(repo=rp, kind="initial"))
         return rp
 
-    set_env(WORKBUDDY_FAKE_MODE="auth_error")
+    set_env(FAKE_CODEBUDDY_MODE="auth_error")
     ra = fresh_repo("repo-auth")
     r = driver.cmd_run_round(ns(repo=ra))
     check(
@@ -313,22 +380,22 @@ def run_checks(check, root):
         r["result"] == "login_required" and "login" in r["detail"].lower(),
     )
 
-    set_env(WORKBUDDY_FAKE_MODE="is_error")
+    set_env(FAKE_CODEBUDDY_MODE="is_error")
     rie = fresh_repo("repo-iserr")
     r = driver.cmd_run_round(ns(repo=rie))
     check("workbuddy is_error JSON with auth text -> login_required", r["result"] == "login_required")
 
-    set_env(WORKBUDDY_FAKE_MODE="exit_fail")
+    set_env(FAKE_CODEBUDDY_MODE="exit_fail")
     re_ = fresh_repo("repo-exit")
     r = driver.cmd_run_round(ns(repo=re_))
     check("workbuddy non-zero exit without auth/quota -> cli_failed", r["result"] == "cli_failed" and "boom" in r["detail"])
 
-    set_env(WORKBUDDY_FAKE_MODE="bad_json")
+    set_env(FAKE_CODEBUDDY_MODE="bad_json")
     rb = fresh_repo("repo-badjson")
     r = driver.cmd_run_round(ns(repo=rb))
     check("workbuddy empty/garbled output -> bad_json", r["result"] == "bad_json")
 
-    set_env(WORKBUDDY_FAKE_MODE="mismatch")
+    set_env(FAKE_CODEBUDDY_MODE="mismatch")
     with open(os.path.join(repo, ".review-loop", "reviews", "round-2.md"), "w") as f:
         f.write("# Round 2\n")
     loop_state.cmd_record_review(ns(repo=repo, round=2, must=1, should=0, nice=0, review_file=".review-loop/reviews/round-2.md"))
@@ -336,17 +403,17 @@ def run_checks(check, root):
     r = driver.cmd_run_round(ns(repo=repo))
     check("workbuddy second-turn session mismatch -> session_mismatch", r["result"] == "session_mismatch")
 
-    set_env(WORKBUDDY_FAKE_MODE="no_session_id")
+    set_env(FAKE_CODEBUDDY_MODE="no_session_id")
     rn2 = fresh_repo("repo-nosid")
     r = driver.cmd_run_round(ns(repo=rn2))
     check("workbuddy first round missing session_id -> no_session_id", r["result"] == "no_session_id")
 
-    set_env(WORKBUDDY_FAKE_MODE="commit")
+    set_env(FAKE_CODEBUDDY_MODE="commit")
     rc = fresh_repo("repo-commit")
     r = driver.cmd_run_round(ns(repo=rc))
     check("workbuddy self-commit -> head_changed", r["result"] == "head_changed")
 
-    set_env(WORKBUDDY_FAKE_MODE="quota_stderr")
+    set_env(FAKE_CODEBUDDY_MODE="quota_stderr")
     rq = fresh_repo("repo-quota")
     r = driver.cmd_run_round(ns(repo=rq, poll=0.2))
     check(
@@ -354,18 +421,18 @@ def run_checks(check, root):
         r["result"] == "quota_exceeded" and load_state(rq).get("failureCooldown") is not None,
     )
 
-    set_env(WORKBUDDY_FAKE_MODE="rate_limit_3")
+    set_env(FAKE_CODEBUDDY_MODE="rate_limit_3")
     rl = fresh_repo("repo-ratelimit")
     r = driver.cmd_run_round(ns(repo=rl, poll=0.2))
     check("workbuddy repeated rate limit kills turn -> rate_limited", r["result"] == "rate_limited")
 
     # ---- model mismatch ----
-    set_env(WORKBUDDY_FAKE_MODE="ok")
-    set_env(WORKBUDDY_FAKE_NEW_SESSION_ID="22222222-2222-4333-8444-555555555555")
-    set_env(WORKBUDDY_FAKE_ACTUAL_MODEL="deepseek-v4.1-flash", WORKBUDDY_FAKE_ACTUAL_EFFORT="high")
+    set_env(FAKE_CODEBUDDY_MODE="ok")
+    set_env(FAKE_CODEBUDDY_NEW_SESSION_ID="22222222-2222-4333-8444-555555555555")
+    set_env(FAKE_CODEBUDDY_ACTUAL_MODEL="deepseek-v4.1-flash", FAKE_CODEBUDDY_ACTUAL_EFFORT="high")
     rmm = fresh_repo("repo-modelmm", model="workbuddy/other-model$low", require_model=True)
     r = driver.cmd_run_round(ns(repo=rmm))
-    del_env("WORKBUDDY_FAKE_ACTUAL_MODEL", "WORKBUDDY_FAKE_ACTUAL_EFFORT")
+    del_env("FAKE_CODEBUDDY_ACTUAL_MODEL", "FAKE_CODEBUDDY_ACTUAL_EFFORT")
     check(
         "workbuddy actual model != required --model -> model_mismatch",
         r["result"] == "model_mismatch" and "实际模型" in r["detail"],
@@ -387,8 +454,8 @@ def run_checks(check, root):
     )
 
     # ---- probe ----
-    set_env(WORKBUDDY_FAKE_MODE="ok")
-    set_env(WORKBUDDY_FAKE_NEW_SESSION_ID="33333333-2222-4333-8444-555555555555")
+    set_env(FAKE_CODEBUDDY_MODE="ok")
+    set_env(FAKE_CODEBUDDY_NEW_SESSION_ID="33333333-2222-4333-8444-555555555555")
     probe_repo = make_repo(os.path.join(root, "repo-probe"))
     pr = driver.cmd_probe(ns(repo=probe_repo, executor="workbuddy", timeout_sec=30))
     check(
@@ -396,7 +463,7 @@ def run_checks(check, root):
         pr["ok"] is True and pr["wroteProbeFile"] is True and pr["response"] == "实现完成\n测试通过",
     )
 
-    set_env(WORKBUDDY_FAKE_MODE="auth_hang")
+    set_env(FAKE_CODEBUDDY_MODE="auth_hang")
     probe_repo2 = make_repo(os.path.join(root, "repo-probe-auth"))
     pr2 = driver.cmd_probe(ns(repo=probe_repo2, executor="workbuddy", timeout_sec=15))
     check(

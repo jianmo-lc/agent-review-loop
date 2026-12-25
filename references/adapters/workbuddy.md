@@ -26,7 +26,7 @@ codebuddy -p --output-format json [--resume <session_id>] [--model <modelId>] [-
 
 ## 输出与解析
 
-stdout 是单个 JSON 对象（与 Claude Code 的 result JSON 同构）：
+- stdout 通常是单个 JSON 对象（与 Claude Code 的 result JSON 同构），真实版本也可能是 **JSON 数组包裹结果对象**（`[{...}]`）或逐行 JSON；`_parse_result_payload` 优先取 `type=="result"` 的对象，其次取最后一个带 `result`/`session_id` 的对象：
 
 ```json
 {
@@ -39,7 +39,7 @@ stdout 是单个 JSON 对象（与 Claude Code 的 result JSON 同构）：
 ```
 
 - `session_id` 取 `session_id`/`sessionId`（UUID）；首轮必须合法并写回 state，续轮必须与 state 相等。
-- `response` 取 `result`；`model` 取 `modelUsage` 的第一个键；若 transcript 有 effort 则记作 `workbuddy/<model>$<effort>`。
+- `response` 取 `result`；`model` 取 `modelUsage` 的第一个键；若 transcript 有 effort 则记作 `workbuddy/<model>$<effort>`。真实 transcript 的 assistant 条目常无顶层 `model`，实际模型在 `providerData.model`（如 `hy4.1-flash-free`），请求模型在 `providerData.requestModelId`（如 `hy4.1-flash`），`_assistant_fields` 依次回退读取。
 - 失败判定：无 JSON → 对 stdout/stderr 尾部 `classify_text`；`is_error` 或退出码非 0 或 `result` 为空 → 对 `result` + stderr 分类，命中 `quota_exceeded`/`rate_limited`/`login_required` 按对应结果落盘，否则 `cli_failed` / `bad_json`。
 - 错误分类在通用规则之上追加：
   - 鉴权 `_AUTH_RE`：`authentication required`、`please use /login`、`not logged in`、`login required`、`authentication failed`、`unauthorized`、`invalid api key`、`invalid ... token`、`oauth` → `login_required`；
@@ -62,15 +62,23 @@ stdout 是单个 JSON 对象（与 Claude Code 的 result JSON 同构）：
 - marker 反查：`latest_marker_entry` / `find_session_by_marker` 按 user 条目文本里的本轮 marker 查找，用于 `recover` 找回首轮会话 id 与升级 done。
 - 运行期监控 `WorkbuddyMonitor`（继承 `LogMonitor`）：tail stdout/err 日志；轮询 transcript 尾部实时更新 `model` 与进度；stdout 中 `is_error` 的 JSON 结果即时分类。`STALL_SUBJECT = "会话日志"`。
 
+## 环境隔离与端点对齐
+
+- `build_env` 在 `base_env()` 之上剔除宿主注入的 `CODEBUDDY_*` / `WORKBUDDY_*` 变量（桌面端会注入 `CODEBUDDY_HOST=workbuddy-desktop`、`CODEBUDDY_CUSTOM_HEADERS`、`CODEBUDDY_ENV_FILE`、`WORKBUDDY_CONFIG_DIR` 等），只保留用户显式配置类：`CODEBUDDY_CONFIG_DIR`、`CODEBUDDY_AUTH_TOKEN`、`CODEBUDDY_API_KEY`、`CODEBUDDY_BASE_URL`、`CODEBUDDY_MODEL`、`CODEBUDDY_SMALL_FAST_MODEL`、`CODEBUDDY_BIG_SLOW_MODEL`、`CODEBUDDY_INTERNET_ENVIRONMENT`、`CODEBUDDY_CLI_PATH`、`WORKBUDDY_CLI_PATH`、`WORKBUDDY_BASE_URL`。
+- **端点对齐**：CLI 登录会话的 `auth.domain` 实测为 `www.codebuddy.cn`，而 CLI 默认业务端点是 `https://copilot.tencent.com`。会话域与默认端点不一致时，CLI 会把 token 刷新钉到会话域（`https://www.codebuddy.cn/v2/plugin/auth/token/refresh`），换回的 token 不被默认端点接受，表现为后续请求 401 `Authentication required`（日志：`endpoint https://copilot.tencent.com mismatches session domain www.codebuddy.cn` / `401 ignored (endpoint mismatch)` / `Failed to refresh token (session site mismatch)`）。
+- 适配器在未显式配置 `CODEBUDDY_BASE_URL` 时，从 CLI 登录文件（macOS：`~/Library/Application Support/CodeBuddyExtension/Data/Public/auth/Tencent-Cloud.coding-copilot.info`，可用 `CODEBUDDY_AUTH_DIR` 覆盖目录）读取 `auth.domain`，推导 `CODEBUDDY_BASE_URL=https://<domain>/v2`（CLI 把该值直接当模型基址，需带 `/v2`）；`WORKBUDDY_BASE_URL` 亦可作为兜底。`CODEBUDDY_BASE_URL` 覆盖实测生效：请求打到 `https://www.codebuddy.cn/v2/...`。
+
 ## doctor
 
-`driver.py doctor --repo <repo>`（或 `--executor workbuddy`）输出：`ok, cliPath, cliVersion, codebuddyHome, projectsDir, projectsDirExists, authConfigured, warnings`。`authConfigured` 为真当且仅当存在 `CODEBUDDY_AUTH_TOKEN` / `CODEBUDDY_API_KEY` 环境变量，或 `~/.codebuddy` 下有 `.credentials.json` / `credentials.json` / `settings.json`；否则警告先在终端运行 `codebuddy` 并用 `/login` 登录。`projects` 目录缺失只警告（首轮后生成）。
+`driver.py doctor --repo <repo>`（或 `--executor workbuddy`）输出：`ok, cliPath, cliVersion, codebuddyHome, projectsDir, projectsDirExists, authConfigured, sessionDomain, sessionAuthFile, baseUrl, warnings`。`authConfigured` 为真当且仅当存在 `CODEBUDDY_AUTH_TOKEN` / `CODEBUDDY_API_KEY` 环境变量，或 `~/.codebuddy` 下有 `.credentials.json` / `credentials.json` / `settings.json`，或 CLI 登录 auth 文件里有 `accessToken`；否则警告先在终端运行 `codebuddy` 并用 `/login` 登录。`projects` 目录缺失只警告（首轮后生成）。
 
 ## probe 与登录态
 
 - `driver.py probe` 在临时目录跑一轮写 `probe.txt` 的最小任务，校验 `response` 非空且文件写出。
 - **CLI 登录态与桌面 App 不共享**：WorkBuddy AI 桌面 App 的登录态保存在 `~/.workbuddy-ai/auth/workbuddy-desktop-ai.info`，是加密的 `$wbEncrypted` envelope，只有桌面 App 能解；`codebuddy` CLI 使用 `~/.codebuddy`（credentials / keychain service `agent-cli`）。因此要作为执行器使用，需要用户在终端运行一次 `codebuddy`（TUI 内执行 `/login`）完成登录。
-- 本机 2026-12-25 实测：独立 `codebuddy` v2.191.3 与 WorkBuddy AI.app 内置 CLI 均未登录，`-p` 直接返回 `Authentication required...`；两者共用 `~/.codebuddy` 状态目录。适配器由 27 项 fake-CLI 离线自测覆盖（`python3 scripts/selftest.py --only workbuddy`）；真实 probe 待登录后运行 `driver.py probe --executor workbuddy` 验证。
+- 本机 2026-12-25 实测：独立 `codebuddy` v2.191.3 与 WorkBuddy AI.app 内置 CLI 初始均未登录，`-p` 直接返回 `Authentication required...`；两者共用 `~/.codebuddy` 状态目录。
+- 登录后实测（CLI 升级到 v2.191.9）：首次 `probe` 成功（15.8s，写出 `probe.txt`，返回 `done`，`providerData.model=hy4.1-flash-free`、`requestModelId=hy4.1-flash`）；随后因上述端点不匹配，刷新后的 token 不被默认端点接受，后续请求 401，且手动调用刷新接口返回 `refresh token failed: session revoked`，需重新 `/login`。修复端点推导后待重新登录再跑一次真实 `probe` / `run-round`。
+- 适配器由 31 项 fake-CLI 离线自测覆盖（`python3 scripts/selftest.py --only workbuddy`），含数组输出解析、真实 transcript 模型读取、宿主环境清理与会话域基址推导。
 
 ## 注意事项
 

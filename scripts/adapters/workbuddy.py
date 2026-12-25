@@ -155,7 +155,101 @@ def binary_version(cli: str) -> str | None:
 
 
 def build_env(cli: str) -> dict:
-    return base_env()
+    """干净的独立 CLI 环境。
+
+    桌面端（WorkBuddy AI.app）会把宿主会话的 CODEBUDDY_* / WORKBUDDY_* 变量注入子进程，
+    其中 CODEBUDDY_HOST / CODEBUDDY_CUSTOM_HEADERS / CODEBUDDY_ENV_FILE 等会让 CLI 以
+    桌面端身份运行并混用宿主上下文；这里只保留用户显式配置的凭据/配置类变量。
+    """
+    env = base_env()
+    keep = {
+        "CODEBUDDY_CONFIG_DIR",
+        "CODEBUDDY_AUTH_TOKEN",
+        "CODEBUDDY_API_KEY",
+        "CODEBUDDY_BASE_URL",
+        "CODEBUDDY_MODEL",
+        "CODEBUDDY_SMALL_FAST_MODEL",
+        "CODEBUDDY_BIG_SLOW_MODEL",
+        "CODEBUDDY_INTERNET_ENVIRONMENT",
+        "CODEBUDDY_CLI_PATH",
+        "WORKBUDDY_CLI_PATH",
+        "WORKBUDDY_BASE_URL",
+    }
+    for key in list(env):
+        if key in keep:
+            continue
+        if key.startswith(("CODEBUDDY_", "WORKBUDDY_")):
+            env.pop(key, None)
+    # 会话域与产品默认端点不一致（登录在 www.codebuddy.cn，默认端点 copilot.tencent.com）时，
+    # CLI 会把刷新钉到会话域，换回来的 token 不被默认端点接受（401 endpoint mismatch）。
+    # 未显式配置时，按已登录会话的 domain 推导业务 API 基址（CLI 直接把该值当模型基址，需带 /v2）。
+    if not env.get("CODEBUDDY_BASE_URL"):
+        base = env.get("WORKBUDDY_BASE_URL") or session_base_url()
+        if base:
+            env["CODEBUDDY_BASE_URL"] = base
+    return env
+
+
+def _auth_dirs() -> list[str]:
+    override = os.environ.get("CODEBUDDY_AUTH_DIR")
+    if override:
+        return [override]
+    dirs = []
+    if os.name == "nt":
+        appdata = os.environ.get("APPDATA")
+        if appdata:
+            dirs.append(os.path.join(appdata, "CodeBuddyExtension", "Data", "Public", "auth"))
+    elif sys.platform == "darwin":
+        dirs.append(os.path.expanduser("~/Library/Application Support/CodeBuddyExtension/Data/Public/auth"))
+    else:
+        dirs.append(os.path.expanduser("~/.config/CodeBuddyExtension/Data/Public/auth"))
+    return dirs
+
+
+def session_auth() -> dict:
+    """Read CLI login session metadata (auth.domain / expiry) from the CodeBuddy auth file."""
+    candidates = []
+    for d in _auth_dirs():
+        if not os.path.isdir(d):
+            continue
+        preferred = os.path.join(d, "Tencent-Cloud.coding-copilot.info")
+        if os.path.isfile(preferred):
+            candidates.append(preferred)
+        try:
+            for fn in sorted(os.listdir(d)):
+                if fn.endswith(".info"):
+                    p = os.path.join(d, fn)
+                    if p not in candidates:
+                        candidates.append(p)
+        except OSError:
+            continue
+    for path in candidates:
+        try:
+            with open(path, "r", encoding="utf-8", errors="replace") as f:
+                obj = json.load(f)
+        except (OSError, ValueError):
+            continue
+        auth = obj.get("auth") if isinstance(obj, dict) else None
+        if not isinstance(auth, dict):
+            continue
+        domain = str(auth.get("domain") or "").strip()
+        if domain and not re.match(r"^[A-Za-z0-9.-]+$", domain):
+            domain = ""
+        return {
+            "path": path,
+            "domain": domain or None,
+            "accessToken": bool(auth.get("accessToken")),
+            "expiresAt": auth.get("expiresAt"),
+            "lastRefreshTime": auth.get("lastRefreshTime"),
+        }
+    return {"path": None, "domain": None, "accessToken": False, "expiresAt": None, "lastRefreshTime": None}
+
+
+def session_base_url() -> str | None:
+    domain = session_auth().get("domain")
+    if not domain:
+        return None
+    return f"https://{domain}/v2"
 
 
 def _model_args(state: dict) -> list[str]:
@@ -191,8 +285,68 @@ def build_command(*, cli, repo, prompt_arg, prompt_meta=None, sid=None, mode="yo
     return cmd
 
 
+def _is_result_obj(obj) -> bool:
+    return isinstance(obj, dict) and (
+        obj.get("type") == "result" or "result" in obj or "session_id" in obj or "sessionId" in obj
+    )
+
+
+def _parse_result_payload(out_text: str) -> dict:
+    """Extract the final result object from stdout.
+
+    Real CLI output varies: a single JSON object, a JSON array wrapping the result object
+    (``[{...}]``), or one JSON object per line (stream). Prefer type=="result".
+    """
+    cleaned = strip_ansi(out_text or "").strip()
+    if not cleaned:
+        return {}
+    try:
+        whole = json.loads(cleaned)
+    except ValueError:
+        whole = None
+    if isinstance(whole, dict):
+        return whole
+    if isinstance(whole, list):
+        dicts = [x for x in whole if isinstance(x, dict)]
+        for obj in reversed(dicts):
+            if obj.get("type") == "result":
+                return obj
+        for obj in reversed(dicts):
+            if _is_result_obj(obj):
+                return obj
+        if dicts:
+            return dicts[-1]
+    # stream / concatenated objects: scan top-level JSON values in order
+    decoder = json.JSONDecoder()
+    found: list[dict] = []
+    pos = 0
+    n = len(cleaned)
+    while pos < n:
+        idx = cleaned.find("{", pos)
+        if idx == -1:
+            break
+        try:
+            obj, end = decoder.raw_decode(cleaned, idx)
+        except ValueError:
+            pos = idx + 1
+            continue
+        if isinstance(obj, dict):
+            if obj.get("type") == "result":
+                return obj
+            found.append(obj)
+            pos = max(end, idx + 1)
+        else:
+            pos = idx + 1
+    for obj in reversed(found):
+        if _is_result_obj(obj):
+            return obj
+    if found:
+        return found[0]
+    return extract_json_object(cleaned)
+
+
 def parse_output(*, out_text, err_text, returncode, marker=None, sid=None, monitor=None):
-    data = extract_json_object(out_text)
+    data = _parse_result_payload(out_text)
     tail = (strip_ansi(out_text or "").strip() + "\n" + strip_ansi(err_text or "").strip())[-800:]
     if not data:
         kind = classify_text(tail)
@@ -314,7 +468,13 @@ def _assistant_fields(obj: dict) -> dict | None:
         return None
     content = obj.get("content") if is_msg else msg.get("content")
     pd = obj.get("providerData") if isinstance(obj.get("providerData"), dict) else {}
-    model = obj.get("model") or (msg or {}).get("model") or pd.get("model") or obj.get("modelId")
+    model = (
+        obj.get("model")
+        or (msg or {}).get("model")
+        or pd.get("model")
+        or pd.get("requestModelId")
+        or obj.get("modelId")
+    )
     effort = obj.get("effort") or obj.get("perTurnEffort") or obj.get("reasoningEffort") or (msg or {}).get("effort")
     status = str(obj.get("status") or "").lower()
     stop_reason = (msg or {}).get("stop_reason")
@@ -583,12 +743,17 @@ def doctor_details(repo: str, cli: str, args, out: dict) -> bool:
     out["projectsDirExists"] = os.path.isdir(out["projectsDir"])
     if not out["projectsDirExists"]:
         out["warnings"].append("未找到 ~/.codebuddy/projects：首轮后可正常写入，recover 依赖它反查会话")
+    sess = session_auth()
+    out["sessionDomain"] = sess.get("domain")
+    out["sessionAuthFile"] = sess.get("path")
+    env_base = os.environ.get("CODEBUDDY_BASE_URL") or os.environ.get("WORKBUDDY_BASE_URL")
+    out["baseUrl"] = env_base or session_base_url()
     has_env = bool(os.environ.get("CODEBUDDY_AUTH_TOKEN") or os.environ.get("CODEBUDDY_API_KEY"))
     has_cfg = any(
         os.path.isfile(os.path.join(home, name))
         for name in (".credentials.json", "credentials.json", "settings.json")
     )
-    out["authConfigured"] = has_env or has_cfg
+    out["authConfigured"] = has_env or has_cfg or bool(sess.get("accessToken"))
     if not out["authConfigured"]:
         out["warnings"].append(
             "未见 WorkBuddy / CodeBuddy 鉴权配置：先在终端运行 codebuddy 并用 /login 登录"
