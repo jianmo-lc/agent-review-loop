@@ -16,7 +16,7 @@ SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 if SCRIPT_DIR not in sys.path:
     sys.path.insert(0, SCRIPT_DIR)
 
-from tests import test_agy, test_claude, test_codex, test_core, test_mcode, test_zcode  # noqa: E402
+from tests import test_agy, test_claude, test_codex, test_core, test_mcode, test_workbuddy, test_zcode  # noqa: E402
 
 SUITES = [
     ("core", test_core.run_checks),
@@ -25,6 +25,7 @@ SUITES = [
     ("claude", test_claude.run_checks),
     ("agy", test_agy.run_checks),
     ("mcode", test_mcode.run_checks),
+    ("workbuddy", test_workbuddy.run_checks),
 ]
 
 

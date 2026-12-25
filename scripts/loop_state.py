@@ -54,7 +54,7 @@ from common import (  # noqa: E402
     update_pid_file,
 )
 
-EXECUTORS = ("zcode", "codex", "claude", "agy", "mcode")
+EXECUTORS = ("zcode", "codex", "claude", "agy", "mcode", "workbuddy")
 
 
 def _adapter(executor: str):
@@ -1145,7 +1145,7 @@ def finish_round(
 
 
 def build_parser() -> argparse.ArgumentParser:
-    p = argparse.ArgumentParser(description="agent-review-loop state manager (executors: zcode/codex/claude/agy/mcode)")
+    p = argparse.ArgumentParser(description="agent-review-loop state manager (executors: zcode/codex/claude/agy/mcode/workbuddy)")
     sub = p.add_subparsers(dest="cmd", required=True)
 
     sp = sub.add_parser("init")
@@ -1154,7 +1154,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--executor",
         choices=list(EXECUTORS),
         default="zcode",
-        help="执行器：zcode（默认）/ codex / claude / agy / mcode",
+        help="执行器：zcode（默认）/ codex / claude / agy / mcode / workbuddy",
     )
     sp.add_argument(
         "--session",

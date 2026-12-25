@@ -2,7 +2,7 @@
 
 ## 审核范围与基线模式
 
-`loop_state.py init`（`--executor zcode|codex|claude|agy|mcode`，默认 zcode）记录 `baseline.head`（当前 HEAD）和当前脏工作区快照（路径→sha256，排除状态目录（`.review-loop/`，或沿用的 `.zcode-review-loop/`）和 `--exclude` 模式）。
+`loop_state.py init`（`--executor zcode|codex|claude|agy|mcode|workbuddy`，默认 zcode）记录 `baseline.head`（当前 HEAD）和当前脏工作区快照（路径→sha256，排除状态目录（`.review-loop/`，或沿用的 `.zcode-review-loop/`）和 `--exclude` 模式）。
 
 - **future 模式（默认）**：适合 `init` 后由执行方实现新任务。`loop_state.py scope` 返回相对 `baseline.head` 有差异且相对基线快照有变化的文件（启动时已有且未变化的脏文件不纳入；之后被改动的既有脏文件会纳入）。
 - **current 模式（`--include-current`）**：接管执行方已完成的改动。把启动时当前未提交改动全部视为交付范围，但仍建议用 `--exclude` 排除无关目录（`.scratch/**` 等），并把 `scope` 结果先向用户确认。
@@ -90,5 +90,5 @@ Lean: ...
 2. `phase=working`（旧版 `zcode_working` 同义；pendingSend 已发送且无 completedAtMs）：先跑 `python3 $SK/driver.py recover --repo <repo>`（幂等判定 done/interrupted/仍在运行，绝不重发）。不要再次发送 pendingSend。
 3. `phase=send_prepared`：auto 模式在后台运行 `driver.py run-round --repo <repo>`（manual 模式走 manual-copy 流程）；不要盲发。
 4. `phase=review_pending` / `review_ready`：按 `nextAction` 审核或 prepare-send。
-5. `phase=paused`：把 `pauseReason` 告知用户；`login_required` 提示用户在终端重新登录对应 CLI（zcode `zcode login` / `codex login` / `claude` / `agy` / `mcode`）；处理后 `resume`，再按 `nextAction` 继续。
+5. `phase=paused`：把 `pauseReason` 告知用户；`login_required` 提示用户在终端重新登录对应 CLI（zcode `zcode login` / `codex login` / `claude` / `agy` / `mcode` / workbuddy `codebuddy` 后 `/login`）；处理后 `resume`，再按 `nextAction` 继续。
 6. `phase=passed`：直接整理最终汇报。

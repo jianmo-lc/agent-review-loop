@@ -2,7 +2,7 @@
 
 把「实现 → 审核 → 修复」做成可恢复的闭环：当前会话（审核者）用 `ponytail-review` 审核交付，把 Must fix / Should fix 发回**同一个**实现代理会话（worker），直到没有 Must fix 和 Should fix。worker 通过各自的原生 headless CLI 驱动，全程不碰 GUI、不依赖桌面窗口。
 
-默认执行器是 **ZCode**，也可选 **Codex CLI**、**Claude Code**、**Antigravity CLI**、**MiniMax Code**。
+默认执行器是 **ZCode**，也可选 **Codex CLI**、**Claude Code**、**Antigravity CLI**、**MiniMax Code**、**WorkBuddy Code**（CLI 名 `codebuddy` / `cbc`）。
 
 ```
 你的需求 / 计划
@@ -37,6 +37,7 @@
 | `claude` | `claude -p --output-format json` | UUID | `$CLAUDE_CONFIG_DIR/projects/<cwd>/<sid>.jsonl` | 自动禁用 Skill 工具防角色串台 |
 | `agy` | `agy -p ... --output-format json` | UUID | `~/.gemini/antigravity-cli`（`history.jsonl` 反查） | 模型不可实测，回退 `--model` 声明值 |
 | `mcode` | `mcode exec ... --output-format json` | `mvs_...` | `~/.minimax/v2/sessions/**`（含思考强度） | — |
+| `workbuddy` | `codebuddy -p --output-format json`（`cbc` 同） | UUID | `~/.codebuddy/projects/<cwd>/<sid>.jsonl` | `--disallowedTools Skill` |
 
 各执行器的命令参数、输出结构、存储路径、错误分类与已知坑见 [`references/adapters/`](references/adapters/)。
 
@@ -51,7 +52,7 @@ SK=~/.agents/skills/agent-review-loop/scripts
 python3 $SK/driver.py doctor --repo "$PWD"
 python3 $SK/driver.py probe  --repo "$PWD"
 
-# 2. 初始化（默认执行器 zcode；可选 codex / claude / agy / mcode）
+# 2. 初始化（默认执行器 zcode；可选 codex / claude / agy / mcode / workbuddy）
 python3 $SK/loop_state.py init --repo "$PWD" --executor zcode --session new --max-rounds 8 \
   --verify "pnpm test" --verify "pnpm typecheck" \
   [--task-file plan.md] [--model "provider/model$level"] [--exclude ".scratch/**"]
@@ -71,7 +72,7 @@ python3 $SK/driver.py run-round --repo "$PWD"
 
 - 审核前用 `loop_state.py scope --repo "$PWD"` 拿到本轮交付文件清单；`record-review` 的 `--must/--should` 为 0 时自动进入 `passed`。
 - `--session new` 适用于所有执行器；`--session sess_xxx` attach 与 `--mode manual` 仅 zcode 支持。
-- `--model provider/model[$level]`：codex / claude / agy / mcode 会显式传给 CLI；zcode 仅作 attach 期望校验（换模型需在桌面端切换后 attach）。不传则用各 CLI 自身默认模型。
+- `--model provider/model[$level]`：codex / claude / agy / mcode / workbuddy 会显式传给 CLI；zcode 仅作 attach 期望校验（换模型需在桌面端切换后 attach）。不传则用各 CLI 自身默认模型。
 - 完整流程、暂停/恢复、汇报规则见 [`SKILL.md`](SKILL.md)。
 
 ## 常用命令
@@ -115,7 +116,7 @@ history/            # reset --archive 归档
 ## 自测
 
 ```bash
-python3 scripts/selftest.py               # 全部套件：core / zcode / codex / claude / agy / mcode
+python3 scripts/selftest.py               # 全部套件：core / zcode / codex / claude / agy / mcode / workbuddy
 python3 scripts/selftest.py --only zcode  # 单个套件
 ```
 
@@ -127,7 +128,7 @@ python3 scripts/selftest.py --only zcode  # 单个套件
 SKILL.md                      # skill 入口：角色边界、执行器一览、流程与命令
 references/
   review-protocol.md          # 审核报告格式、停止/升级规则、汇报模板
-  adapters/{zcode,codex,claude,agy,mcode}.md
+  adapters/{zcode,codex,claude,agy,mcode,workbuddy}.md
 scripts/
   driver.py                   # 通用驱动：doctor / probe / run-round / stop / recover / wait-round / manual-copy
   loop_state.py               # 状态机：init / status / scope / prepare-send / record-review / verify / pause / resume / reset

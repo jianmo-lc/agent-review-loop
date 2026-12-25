@@ -111,7 +111,10 @@ def run_checks(check, root):
     )
 
     # ---- adapter registry ----
-    check("EXECUTORS lists five named executors", EXECUTORS == ("zcode", "codex", "claude", "agy", "mcode"))
+    check(
+        "EXECUTORS lists six named executors",
+        EXECUTORS == ("zcode", "codex", "claude", "agy", "mcode", "workbuddy"),
+    )
     zc = get_adapter("zcode")
     check(
         "zcode adapter exposes executor label + capabilities",

@@ -42,6 +42,7 @@ EXECUTOR_LABELS = {
     "claude": "Claude Code",
     "agy": "Antigravity CLI",
     "mcode": "MiniMax Code",
+    "workbuddy": "WorkBuddy Code",
 }
 PROVIDER_NAME_MAP = {
     "codex": "Codex CLI",
@@ -50,6 +51,8 @@ PROVIDER_NAME_MAP = {
     "mcode": "MiniMax Code",
     "minimax": "MiniMax",
     "zcode": "ZCode",
+    "workbuddy": "WorkBuddy Code",
+    "codebuddy": "WorkBuddy Code",
 }
 
 

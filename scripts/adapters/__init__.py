@@ -48,7 +48,7 @@ from common import (  # noqa: E402
     iso_now,
 )
 
-EXECUTORS = ("zcode", "codex", "claude", "agy", "mcode")
+EXECUTORS = ("zcode", "codex", "claude", "agy", "mcode", "workbuddy")
 
 CAPABILITY_KEYS = (
     "session",

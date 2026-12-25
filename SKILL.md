@@ -3,36 +3,36 @@ name: agent-review-loop
 description: >
   Drive a headless implementation agent through a plan/review loop until no Must fix / Should fix remains.
   The current session reviews each round with ponytail-review and sends findings back to the same
-  implementation session. Executors: zcode (default), codex, claude, agy, mcode.
+  implementation session. Executors: zcode (default), codex, claude, agy, mcode, workbuddy.
   Use whenever the user asks for /agent-review-loop, "X 实现我审核", "X 闭环", "让 X 实现并审核循环",
   "审核并驱动 X 修改", "review loop", or wants an external agent session (ZCode / Codex CLI / Claude Code /
-  Antigravity CLI / MiniMax Code) to implement changes while the current session reviews each round and
+  Antigravity CLI / MiniMax Code / WorkBuddy Code) to implement changes while the current session reviews each round and
   sends findings back. The skill handles state persistence, review scope, headless CLI delivery with
   fail-closed verification, a stall watchdog and session-id locking.
-argument-hint: "[需求/计划文件或说明] [--executor zcode|codex|claude|agy|mcode] [--model provider/model$level] [--session new|sess_xxx] [--mode auto|manual] [--max-rounds 8]"
+argument-hint: "[需求/计划文件或说明] [--executor zcode|codex|claude|agy|mcode|workbuddy] [--model provider/model$level] [--session new|sess_xxx] [--mode auto|manual] [--max-rounds 8]"
 ---
 
 # 实现代理 ↔ ponytail-review 审核闭环（agent-review-loop）
 
-你（当前会话）是**审核者与驱动者**：用 `ponytail-review` 审核执行方（worker）的交付，把 Must fix / Should fix 发回**同一个** worker 会话让它修改，再审核，直到没有 Must fix 和 Should fix。worker 是另一个实现代理，通过各自的原生 headless CLI 驱动（子进程调用，不需要桌面应用窗口可见或截屏点击）。默认执行器是 ZCode，也可用 `--executor` 选 Codex CLI / Claude Code / Antigravity CLI / MiniMax Code。
+你（当前会话）是**审核者与驱动者**：用 `ponytail-review` 审核执行方（worker）的交付，把 Must fix / Should fix 发回**同一个** worker 会话让它修改，再审核，直到没有 Must fix 和 Should fix。worker 是另一个实现代理，通过各自的原生 headless CLI 驱动（子进程调用，不需要桌面应用窗口可见或截屏点击）。默认执行器是 ZCode，也可用 `--executor` 选 Codex CLI / Claude Code / Antigravity CLI / MiniMax Code / WorkBuddy Code（CLI 名 `codebuddy` / `cbc`）。
 
 核心原则：**fail-closed（不确定就暂停，绝不盲发/重发）**、**状态落盘可恢复**、**会话 ID 锁定**、**只动审核与派工，不 commit、不 stash、不还原用户工作区**、**本会话只做计划与审核，不直接实现**。
 
-各执行器的命令形态、输出解析、存储位置、模型实测方式与已知坑见 `references/adapters/`：`zcode.md`（默认，含锁/全局排队/manual 细节）、`codex.md`、`claude.md`、`agy.md`、`mcode.md`。
+各执行器的命令形态、输出解析、存储位置、模型实测方式与已知坑见 `references/adapters/`：`zcode.md`（默认，含锁/全局排队/manual 细节）、`codex.md`、`claude.md`、`agy.md`、`mcode.md`、`workbuddy.md`。
 
 ## 执行器一览
 
-| 维度 | zcode（默认） | codex | claude | agy | mcode |
-| --- | --- | --- | --- | --- | --- |
-| 名称 | ZCode CLI（内置 `zcode.cjs`） | Codex CLI | Claude Code | Antigravity CLI | MiniMax Code |
-| 调用 | `-p <prompt> --cwd <repo> --json --mode yolo [--resume sid]` | `exec [resume sid] --json -o <last> ... -`（stdin） | `-p --output-format json [--resume sid] ...`（stdin） | `-p <prompt> --output-format json [--conversation sid] --mode accept-edits ...` | `exec --cwd <repo> --output-format json --permission full --prompt-mode coding [--session sid] --input -`（stdin） |
-| 会话 id | `sess_...` | UUID | UUID | UUID（`conversation_id`） | `mvs_<hex>` |
-| 会话存储 | `~/.zcode/cli/db/db.sqlite` + `cli/rollout/model-io-<sid>.jsonl` | `$CODEX_HOME/sessions/**/rollout-*-<sid>.jsonl` | `$CLAUDE_CONFIG_DIR/projects/<cwd 编码>/<sid>.jsonl` | `~/.gemini/antigravity-cli/conversations/<sid>.db` + `history.jsonl` | `~/.minimax/v2/sessions/**/session_<b64(sid)>/`（`messages.jsonl`、`llm-call.json`） |
-| 模型实测 | rollout 顶层 `model` / DB `runtime/model_selection` | rollout `turn_context` | transcript `assistant.message.model` + `modelUsage` | **不可实测**，回退 `--model` 声明值 | `messages.jsonl` + `llm-call.json`（含思考强度） |
-| `--model` | 不支持（仅 attach 期望校验；换模型在桌面端切换后 attach） | `--model <modelId> [--effort]` | 同左 | 同左 | `--model <provider>/<modelId> [--effort]`（provider `mcode` 归一化为 `minimax`） |
-| 运行监控 | rollout 增量 + stderr | 输出日志 + JSONL 错误事件 + stderr | 会话日志 transcript + stderr | 输出日志 + stderr | 会话日志 transcript + stderr |
-| 角色串台防线 | `--disallowed-tools Skill` + `ZCODE_LOOP_ACTIVE=1` + 每轮角色声明 | 每轮角色声明 | `--disallowedTools Skill` + 角色声明 | `--disable-slash-commands` + 角色声明 | 每轮角色声明 |
-| 附加能力 | 锁 preflight、跨仓库全局排队锁、presence 检查、manual 降级、attach、`--attach` | 无 | 无 | 无 | 无 |
+| 维度 | zcode（默认） | codex | claude | agy | mcode | workbuddy |
+| --- | --- | --- | --- | --- | --- | --- |
+| 名称 | ZCode CLI（内置 `zcode.cjs`） | Codex CLI | Claude Code | Antigravity CLI | MiniMax Code | WorkBuddy Code（`codebuddy` / `cbc`） |
+| 调用 | `-p <prompt> --cwd <repo> --json --mode yolo [--resume sid]` | `exec [resume sid] --json -o <last> ... -`（stdin） | `-p --output-format json [--resume sid] ...`（stdin） | `-p <prompt> --output-format json [--conversation sid] --mode accept-edits ...` | `exec --cwd <repo> --output-format json --permission full --prompt-mode coding [--session sid] --input -`（stdin） | `-p --output-format json [--resume sid] ...`（stdin） |
+| 会话 id | `sess_...` | UUID | UUID | UUID（`conversation_id`） | `mvs_<hex>` | UUID |
+| 会话存储 | `~/.zcode/cli/db/db.sqlite` + `cli/rollout/model-io-<sid>.jsonl` | `$CODEX_HOME/sessions/**/rollout-*-<sid>.jsonl` | `$CLAUDE_CONFIG_DIR/projects/<cwd 编码>/<sid>.jsonl` | `~/.gemini/antigravity-cli/conversations/<sid>.db` + `history.jsonl` | `~/.minimax/v2/sessions/**/session_<b64(sid)>/`（`messages.jsonl`、`llm-call.json`） | `$CODEBUDDY_CONFIG_DIR/projects/<cwd 编码>/<sid>.jsonl`（`~/.codebuddy`） |
+| 模型实测 | rollout 顶层 `model` / DB `runtime/model_selection` | rollout `turn_context` | transcript `assistant.message.model` + `modelUsage` | **不可实测**，回退 `--model` 声明值 | `messages.jsonl` + `llm-call.json`（含思考强度） | transcript `message.model`/`effort` + `modelUsage` |
+| `--model` | 不支持（仅 attach 期望校验；换模型在桌面端切换后 attach） | `--model <modelId> [--effort]` | 同左 | 同左 | `--model <provider>/<modelId> [--effort]`（provider `mcode` 归一化为 `minimax`） | `--model <modelId> [--effort]` |
+| 运行监控 | rollout 增量 + stderr | 输出日志 + JSONL 错误事件 + stderr | 会话日志 transcript + stderr | 输出日志 + stderr | 会话日志 transcript + stderr | 会话日志 transcript + stderr |
+| 角色串台防线 | `--disallowed-tools Skill` + `ZCODE_LOOP_ACTIVE=1` + 每轮角色声明 | 每轮角色声明 | `--disallowedTools Skill` + 角色声明 | `--disable-slash-commands` + 角色声明 | 每轮角色声明 | `--disallowedTools Skill` + 角色声明 |
+| 附加能力 | 锁 preflight、跨仓库全局排队锁、presence 检查、manual 降级、attach、`--attach` | 无 | 无 | 无 | 无 | 无 |
 
 公共能力（所有执行器）：`doctor` / `probe` / `run-round` / `stop` / `recover`；会话 id 首轮锁定 + 续轮断言；`changedFiles` 半成品差异；HEAD 断言；失败冷却（`rate_limited`/`quota_exceeded` 后默认 300s 冷却拒绝自动重试）；长 prompt 保护（>100KB 落临时文件只传指针，marker 留在首行）；回合看门狗（stalled / timeout 杀进程组）；运行中 quota 首击即杀、持续限流按阈值杀。
 
@@ -43,7 +43,7 @@ argument-hint: "[需求/计划文件或说明] [--executor zcode|codex|claude|ag
 - **所有实现与修复只能交给执行方**（`prepare-send` → `run-round`，zcode manual 模式走 `manual-copy` → 用户粘贴 → `wait-round`），包括"就改一行""顺手修一下"的小问题；审核发现一律只写进 `reviews/round-N.md`，由下一轮发回。
 - 如果用户在流程中要求本会话直接实现或修改代码：有状态时先 `loop_state.py pause --repo <repo> --reason "用户要求本会话直接实现"`，向用户说明本 skill 下本会话只做计划与审核、不直接实现；只有用户明确要求中止/退出本 skill 流程后，才可按普通会话处理。
 - 以上是提示词层约束，脚本无法强制拦截宿主模型自己的编辑工具；一旦发现自己在改仓库源码，立即停止并在汇报里如实说明（不要把改动冒充执行方的交付）。
-- 防角色串台（执行方可能扫描 `~/.agents/skills` 并加载本 skill 把自己当审核方拒绝实现）：每轮指令首部都带【实现方角色声明】；子进程环境带 `REVIEW_LOOP_ACTIVE=1`（zcode 另带 `ZCODE_LOOP_ACTIVE=1`）使 loop 脚本拒绝被 worker 调用；zcode/claude 额外禁用 Skill 工具，agy 禁用 slash command。若仍出现执行方自称审核方/拒绝实现/0 改动：立即 pause 汇报，**不要在同一会话反复纠正**；归档该会话、用新任务重开。
+- 防角色串台（执行方可能扫描 `~/.agents/skills` 并加载本 skill 把自己当审核方拒绝实现）：每轮指令首部都带【实现方角色声明】；子进程环境带 `REVIEW_LOOP_ACTIVE=1`（zcode 另带 `ZCODE_LOOP_ACTIVE=1`）使 loop 脚本拒绝被 worker 调用；zcode/claude/workbuddy 额外禁用 Skill 工具，agy 禁用 slash command。若仍出现执行方自称审核方/拒绝实现/0 改动：立即 pause 汇报，**不要在同一会话反复纠正**；归档该会话、用新任务重开。
 
 ## 前置与依赖
 
@@ -54,7 +54,7 @@ argument-hint: "[需求/计划文件或说明] [--executor zcode|codex|claude|ag
 - 两种模式：`auto`（默认，CLI 派工+取结果全自动）；`manual`（降级：**仅 zcode**，仅支持 attach 已有会话，人工粘贴发送，`wait-round` 只盯 rollout 等完成）。非 zcode 执行器只支持 `--session new --mode auto`。
 - **模型选择**：
   - zcode：CLI 无 `--model`，loop 绝不改写 `provider_config.json`/默认模型。要换模型：用户在桌面端切好后 `--session sess_xxx` attach。`init --model provider/model[$level]` 只作为 attach 会话的期望模型，与 DB 实际模型不符直接拒绝。
-  - codex / claude / agy / mcode：`init --model provider/model[$level]` 会显式传给 CLI（`--model <modelId>` + 合法时加 `--effort <level>`，mcode 传 `provider/modelId`）；不传则用 CLI 自身默认。`--require-model` 时运行回合实际模型与 `--model` 不符 → `model_mismatch` 暂停（默认只 warning，见 `status.session.model` / `pendingSend.modelWarning`）。agy 无法实测模型，`modelInfo` 回退声明值并显示「（执行方声明，未实测）」。
+  - codex / claude / agy / mcode / workbuddy：`init --model provider/model[$level]` 会显式传给 CLI（`--model <modelId>` + 合法时加 `--effort <level>`，mcode 传 `provider/modelId`）；不传则用 CLI 自身默认。`--require-model` 时运行回合实际模型与 `--model` 不符 → `model_mismatch` 暂停（默认只 warning，见 `status.session.model` / `pendingSend.modelWarning`）。agy 无法实测模型，`modelInfo` 回退声明值并显示「（执行方声明，未实测）」。
 - **zcode 专属运行约束**（详见 `references/adapters/zcode.md`）：运行 loop 期间建议退出 ZCode 桌面端（headless CLI 与桌面端共用 `~/.zcode` 文件锁）；`run-round` 发送前做锁 preflight 与受控自清理（残留空锁目录不满足安全闸门 → `lock_preflight` 暂停；`doctor --fix` 可单独清理；`--allow-desktop-clean` 支持桌面端开着时受控清理）；跨仓库全局排队锁（`~/.zcode-review-loop/global.lock`，`--wait-lock-sec` 可排队等待，默认拿不到立刻 `global_lock_busy`）；`--require-no-desktop` 可强制要求退出桌面端；`--session sess_xxx` attach 桌面端会话时用 presence 判忙（`--ignore-presence-pids` 逃生），`ps` 不可用（`doctor.processScanOk=false`）时回退 rollout 活跃度判断。
 - 非 zcode 执行器无锁 preflight / 全局排队锁 / presence 检查；`--attach` 仅 zcode 支持。
 
@@ -150,7 +150,7 @@ python3 $SK/loop_state.py resume --repo "$PWD"
 python3 $SK/driver.py run-round --repo "$PWD"
 ```
 
-`run-round` 阻塞到本轮结束：单飞锁防并发 →（zcode：**全局排队锁** → **锁 preflight**/受控自清理，不通过 → `lock_preflight` 暂停且不发送）→ 按 `state.executor` 组装命令（zcode `-p <msg> --cwd <repo> --json --mode yolo [--resume <sid>]`；codex/claude/mcode 从 stdin 喂 prompt；agy 把 prompt 放 argv；prompt 超 100KB 自动改传临时文件指针；首轮无 resume/session 参数，之后一律带 state 里的会话 id）→ 写 `run.pid` → 看门狗（默认 2s 轮询）盯 `stop.requested` 标志、输出日志/会话日志 **增量扫描**（结构化错误与 stderr 关键词：quota 首击即杀；限流 ≥3 次或持续 ≥180s 才杀）、日志/会话 mtime 静默与总时长 → 每 ≥5s 刷新实时诊断 sidecar `logs/run-*.meta.json` → 退出后解析 JSON/JSONL 的回复与 session id → **sessionId 断言**（首轮必须拿到合法 id 并写回 state；续轮必须与 state 相等，否则 `session_mismatch` 暂停）→ **HEAD 断言**（变了即 `head_changed` 暂停告警，不回滚）→ 记录实际模型到 `session.model` 并按 `--model` 期望校验 → 计算 `changedFiles`（相对 `preSendFiles` 快照的半成品差异）→ 落盘摘要并把 `phase` 推到 `review_pending` 或 `paused`。`run-round` 结束后 `run.pid` 带 `endedAt/endResult`，`status.runtime`/`status.residue` 可查残留。发送前若处于 `failureCooldown` 冷却期（上次 `rate_limited`/`quota_exceeded`，默认 300s）会直接 `cooldown_active` 拒绝；确认已恢复可加 `--force-cooldown`。
+`run-round` 阻塞到本轮结束：单飞锁防并发 →（zcode：**全局排队锁** → **锁 preflight**/受控自清理，不通过 → `lock_preflight` 暂停且不发送）→ 按 `state.executor` 组装命令（zcode `-p <msg> --cwd <repo> --json --mode yolo [--resume <sid>]`；codex/claude/mcode/workbuddy 从 stdin 喂 prompt；agy 把 prompt 放 argv；prompt 超 100KB 自动改传临时文件指针；首轮无 resume/session 参数，之后一律带 state 里的会话 id）→ 写 `run.pid` → 看门狗（默认 2s 轮询）盯 `stop.requested` 标志、输出日志/会话日志 **增量扫描**（结构化错误与 stderr 关键词：quota 首击即杀；限流 ≥3 次或持续 ≥180s 才杀）、日志/会话 mtime 静默与总时长 → 每 ≥5s 刷新实时诊断 sidecar `logs/run-*.meta.json` → 退出后解析 JSON/JSONL 的回复与 session id → **sessionId 断言**（首轮必须拿到合法 id 并写回 state；续轮必须与 state 相等，否则 `session_mismatch` 暂停）→ **HEAD 断言**（变了即 `head_changed` 暂停告警，不回滚）→ 记录实际模型到 `session.model` 并按 `--model` 期望校验 → 计算 `changedFiles`（相对 `preSendFiles` 快照的半成品差异）→ 落盘摘要并把 `phase` 推到 `review_pending` 或 `paused`。`run-round` 结束后 `run.pid` 带 `endedAt/endResult`，`status.runtime`/`status.residue` 可查残留。发送前若处于 `failureCooldown` 冷却期（上次 `rate_limited`/`quota_exceeded`，默认 300s）会直接 `cooldown_active` 拒绝；确认已恢复可加 `--force-cooldown`。
 
 宿主拿到后台完成通知后直接 `loop_state.py status --repo "$PWD"` 读结果；done 时读 `logs/` 里的 worker 摘要（整合进审核的验证声明，注明是否我方复跑测试）。**不要在前台阻塞跑 run-round，也不要反复轮询。**
 
